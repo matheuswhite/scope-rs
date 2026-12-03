@@ -11,6 +11,14 @@ use std::{
 static ANSI_ESCAPE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
 
+/// After a call ends without its reply (timeout or cancel), how long the device
+/// must stay quiet before the next call is sent: a late reply that arrives in
+/// the meantime is dropped instead of answering that call.
+const QUIET_AFTER_FAILURE: Duration = Duration::from_millis(300);
+
+/// The longest a late reply holds the next call back.
+const MAX_DRAIN: Duration = Duration::from_secs(5);
+
 /// What a plugin waits for after sending, as `send_and_wait` built it from the
 /// call arguments and the plugin's `M.config`.
 #[derive(Clone, Debug)]
@@ -28,7 +36,32 @@ pub struct WaitSpec {
 
 /// The lines received before the expected one and the expected line itself,
 /// or why the wait failed.
-pub type WaitResult = Result<(Vec<Vec<u8>>, Vec<u8>), String>;
+pub type WaitResult = Result<(Vec<Vec<u8>>, Vec<u8>), WaitError>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WaitError {
+    /// The expected line did not arrive in time.
+    Timeout,
+    /// A line matched the error pattern.
+    ErrorLine(Vec<u8>),
+    /// The call was not made: an invalid pattern, or the wrong interface.
+    Rejected(String),
+}
+
+impl WaitError {
+    /// Whether the device caused the failure, so that sending again may help.
+    pub fn retryable(&self) -> bool {
+        !matches!(self, WaitError::Rejected(_))
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            WaitError::Timeout => "timeout".to_string(),
+            WaitError::ErrorLine(line) => String::from_utf8_lossy(line).into_owned(),
+            WaitError::Rejected(reason) => reason.clone(),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum WaitOutcome {
@@ -68,7 +101,7 @@ impl LineWaiter {
             .strip
             .iter()
             .map(|pattern| {
-                Regex::new(pattern)
+                Regex::new(&format!("(?-u){pattern}"))
                     .map_err(|err| format!("invalid strip_msg pattern \"{pattern}\": {err}"))
             })
             .collect::<Result<_, _>>()?;
@@ -87,6 +120,13 @@ impl LineWaiter {
 
     /// Takes one received line, its terminator included.
     pub fn feed(&mut self, line: &[u8]) -> Option<WaitOutcome> {
+        match self.step(line) {
+            Step::Ended(outcome) => Some(outcome),
+            Step::Skipped | Step::Kept => None,
+        }
+    }
+
+    fn step(&mut self, line: &[u8]) -> Step {
         let mut line = ANSI_ESCAPE.replace_all(line, &b""[..]).into_owned();
         for strip in &self.strip {
             line = strip.replace_all(&line, &b""[..]).into_owned();
@@ -94,24 +134,24 @@ impl LineWaiter {
         let line = trim_end(&line);
 
         if line.is_empty() || self.is_echo(line) || self.ignore.iter().any(|re| re.is_match(line)) {
-            return None;
+            return Step::Skipped;
         }
 
         if self.error.as_ref().is_some_and(|re| re.is_match(line)) {
-            return Some(WaitOutcome::Failed {
+            return Step::Ended(WaitOutcome::Failed {
                 line: line.to_vec(),
             });
         }
 
         if self.expected.is_match(line) {
-            return Some(WaitOutcome::Matched {
+            return Step::Ended(WaitOutcome::Matched {
                 lines: std::mem::take(&mut self.lines),
                 matched: line.to_vec(),
             });
         }
 
         self.lines.push(line.to_vec());
-        None
+        Step::Kept
     }
 
     fn is_echo(&self, line: &[u8]) -> bool {
@@ -136,10 +176,18 @@ impl LineWaiter {
     }
 }
 
+enum Step {
+    Skipped,
+    Kept,
+    Ended(WaitOutcome),
+}
+
 /// The `send_and_wait` calls in flight: a call is sent only once the one
-/// before it has ended.
+/// before it has ended, and after a call that ended without its reply, only
+/// once the device has been quiet for `QUIET_AFTER_FAILURE`.
 pub struct WaitQueue<K> {
     waits: VecDeque<Queued<K>>,
+    drain: Option<Drain>,
 }
 
 struct Queued<K> {
@@ -148,10 +196,28 @@ struct Queued<K> {
     waiter: LineWaiter,
 }
 
+/// The reply of a call that already ended, still being dropped.
+struct Drain {
+    waiter: LineWaiter,
+    quiet_until: Instant,
+    give_up_at: Instant,
+}
+
+impl Drain {
+    fn new(waiter: LineWaiter, now: Instant) -> Self {
+        Self {
+            waiter,
+            quiet_until: now + QUIET_AFTER_FAILURE,
+            give_up_at: now + MAX_DRAIN,
+        }
+    }
+}
+
 impl<K> Default for WaitQueue<K> {
     fn default() -> Self {
         Self {
             waits: VecDeque::new(),
+            drain: None,
         }
     }
 }
@@ -168,6 +234,13 @@ impl<K> WaitQueue<K> {
     /// The message of the call that has just become the one waiting, to be
     /// sent at `now`.
     pub fn next_to_send(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if let Some(drain) = &self.drain {
+            if now < drain.quiet_until && now < drain.give_up_at {
+                return None;
+            }
+            self.drain = None;
+        }
+
         let active = self.waits.front_mut()?;
         let message = active.message.take()?;
         active.waiter.start(now);
@@ -175,9 +248,18 @@ impl<K> WaitQueue<K> {
         Some(message)
     }
 
-    /// Takes one received line for the call whose message was sent, and
-    /// returns that call's result when the line ends it.
-    pub fn feed(&mut self, line: &[u8]) -> Option<(K, WaitResult)> {
+    /// Takes one line received at `now` for the call whose message was sent,
+    /// and returns that call's result when the line ends it.
+    pub fn feed(&mut self, line: &[u8], now: Instant) -> Option<(K, WaitResult)> {
+        if let Some(drain) = &mut self.drain {
+            match drain.waiter.step(line) {
+                Step::Ended(_) => self.drain = None,
+                Step::Kept => drain.quiet_until = now + QUIET_AFTER_FAILURE,
+                Step::Skipped => {}
+            }
+            return None;
+        }
+
         let active = self.waits.front_mut()?;
         if active.message.is_some() {
             return None;
@@ -185,7 +267,7 @@ impl<K> WaitQueue<K> {
 
         let result = match active.waiter.feed(line)? {
             WaitOutcome::Matched { lines, matched } => Ok((lines, matched)),
-            WaitOutcome::Failed { line } => Err(String::from_utf8_lossy(&line).into_owned()),
+            WaitOutcome::Failed { line } => Err(WaitError::ErrorLine(line)),
         };
         let active = self
             .waits
@@ -202,22 +284,34 @@ impl<K> WaitQueue<K> {
             return None;
         }
 
-        self.waits.pop_front().map(|active| active.key)
+        let active = self.waits.pop_front()?;
+        self.drain = Some(Drain::new(active.waiter, now));
+
+        Some(active.key)
     }
 
     /// Drops every call whose key matches, sent or not.
-    pub fn cancel(&mut self, mut matches: impl FnMut(&K) -> bool) -> Vec<K> {
+    pub fn cancel(&mut self, now: Instant, mut matches: impl FnMut(&K) -> bool) -> Vec<K> {
         let (cancelled, kept) = std::mem::take(&mut self.waits)
             .into_iter()
             .partition::<VecDeque<_>, _>(|queued| matches(&queued.key));
         self.waits = kept;
 
-        cancelled.into_iter().map(|queued| queued.key).collect()
+        let mut keys = vec![];
+        for queued in cancelled {
+            if queued.message.is_none() {
+                self.drain = Some(Drain::new(queued.waiter, now));
+            }
+            keys.push(queued.key);
+        }
+        keys
     }
 }
 
+/// Compiles `pattern` to match a whole line, any byte included: Unicode mode
+/// would keep `.` from matching a byte that is not valid UTF-8.
 fn whole_line(pattern: &str, what: &str) -> Result<Regex, String> {
-    Regex::new(&format!("^(?:{pattern})$"))
+    Regex::new(&format!("(?-u)^(?:{pattern})$"))
         .map_err(|err| format!("invalid {what} pattern \"{pattern}\": {err}"))
 }
 
@@ -425,13 +519,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_line_with_a_byte_that_is_not_utf8_still_matches() {
+        let mut waiter = LineWaiter::new(&WaitSpec {
+            ignore: vec!["uart.*".to_string()],
+            ..spec(".*OK")
+        })
+        .unwrap();
+
+        assert_eq!(waiter.feed(b"uart:\xff\r\n"), None);
+        assert_eq!(
+            waiter.feed(b"\xfe OK\r\n"),
+            Some(WaitOutcome::Matched {
+                lines: vec![],
+                matched: b"\xfe OK".to_vec()
+            })
+        );
+    }
+
+    #[test]
+    fn a_pattern_with_a_non_ascii_literal_still_matches() {
+        let mut waiter = LineWaiter::new(&spec("conexão .*")).unwrap();
+
+        assert!(waiter.feed("conexão ok\r\n".as_bytes()).is_some());
+    }
+
     fn queue_with(keys: &[&'static str]) -> WaitQueue<&'static str> {
         let mut queue = WaitQueue::default();
         for key in keys {
             queue.push(
                 *key,
                 key.as_bytes().to_vec(),
-                LineWaiter::new(&spec("OK")).unwrap(),
+                LineWaiter::new(&WaitSpec {
+                    timeout: Some(Duration::from_millis(100)),
+                    ignore: vec!["LOG .*".to_string()],
+                    ..spec("OK")
+                })
+                .unwrap(),
             );
         }
         queue
@@ -445,9 +569,9 @@ mod tests {
         assert_eq!(queue.next_to_send(now), Some(b"AT+CSQ".to_vec()));
         assert_eq!(queue.next_to_send(now), None);
 
-        assert_eq!(queue.feed(b"+CSQ: 20,99\r\n"), None);
+        assert_eq!(queue.feed(b"+CSQ: 20,99\r\n", now), None);
         assert_eq!(
-            queue.feed(b"OK\r\n"),
+            queue.feed(b"OK\r\n", now),
             Some((
                 "AT+CSQ",
                 Ok((vec![b"+CSQ: 20,99".to_vec()], b"OK".to_vec()))
@@ -460,11 +584,12 @@ mod tests {
     #[test]
     fn a_line_before_the_send_reaches_no_call() {
         let mut queue = queue_with(&["AT"]);
+        let now = Instant::now();
 
-        assert_eq!(queue.feed(b"OK\r\n"), None);
+        assert_eq!(queue.feed(b"OK\r\n", now), None);
 
-        queue.next_to_send(Instant::now());
-        assert!(queue.feed(b"OK\r\n").is_some());
+        queue.next_to_send(now);
+        assert!(queue.feed(b"OK\r\n", now).is_some());
     }
 
     #[test]
@@ -479,28 +604,21 @@ mod tests {
             })
             .unwrap(),
         );
-        queue.next_to_send(Instant::now());
+        let now = Instant::now();
+        queue.next_to_send(now);
 
         assert_eq!(
-            queue.feed(b"+CME ERROR: 10\r\n"),
-            Some(("AT+CSQ", Err("+CME ERROR: 10".to_string())))
+            queue.feed(b"+CME ERROR: 10\r\n", now),
+            Some((
+                "AT+CSQ",
+                Err(WaitError::ErrorLine(b"+CME ERROR: 10".to_vec()))
+            ))
         );
     }
 
     #[test]
     fn only_the_sent_call_expires() {
-        let mut queue = WaitQueue::default();
-        for key in ["first", "second"] {
-            queue.push(
-                key,
-                vec![],
-                LineWaiter::new(&WaitSpec {
-                    timeout: Some(Duration::from_millis(100)),
-                    ..spec("OK")
-                })
-                .unwrap(),
-            );
-        }
+        let mut queue = queue_with(&["first", "second"]);
         let now = Instant::now();
         let later = now + Duration::from_millis(100);
 
@@ -510,21 +628,126 @@ mod tests {
         assert_eq!(queue.expire(later), Some("first"));
         assert_eq!(queue.expire(later), None);
 
-        queue.next_to_send(later);
-        assert_eq!(queue.expire(later + Duration::from_millis(99)), None);
+        let sent = later + QUIET_AFTER_FAILURE;
+        queue.next_to_send(sent);
+        assert_eq!(queue.expire(sent + Duration::from_millis(99)), None);
         assert_eq!(
-            queue.expire(later + Duration::from_millis(100)),
+            queue.expire(sent + Duration::from_millis(100)),
             Some("second")
         );
     }
 
     #[test]
-    fn cancel_drops_the_matching_calls_and_lets_the_next_one_go() {
+    fn after_a_timeout_the_late_reply_is_dropped_before_the_next_call() {
+        let mut queue = queue_with(&["AT+COPS=?", "AT+CSQ"]);
+        let now = Instant::now();
+        let ms = |ms| now + Duration::from_millis(ms);
+
+        queue.next_to_send(now);
+        assert_eq!(queue.expire(ms(100)), Some("AT+COPS=?"));
+        assert_eq!(queue.next_to_send(ms(100)), None);
+
+        assert_eq!(
+            queue.feed(b"+COPS: (2,\"TIM\",\"TIM\",\"72404\",7)\r\n", ms(200)),
+            None
+        );
+        assert_eq!(queue.next_to_send(ms(300)), None);
+        assert_eq!(queue.feed(b"OK\r\n", ms(300)), None);
+
+        assert_eq!(queue.next_to_send(ms(300)), Some(b"AT+CSQ".to_vec()));
+        assert_eq!(queue.feed(b"+CSQ: 20,99\r\n", ms(310)), None);
+        assert_eq!(
+            queue.feed(b"OK\r\n", ms(320)),
+            Some((
+                "AT+CSQ",
+                Ok((vec![b"+CSQ: 20,99".to_vec()], b"OK".to_vec()))
+            ))
+        );
+    }
+
+    #[test]
+    fn the_next_call_goes_once_the_device_stays_quiet() {
+        let mut queue = queue_with(&["AT+COPS=?", "AT+CSQ"]);
+        let now = Instant::now();
+
+        queue.next_to_send(now);
+        queue.expire(now + Duration::from_millis(100));
+
+        let quiet = now + Duration::from_millis(100) + QUIET_AFTER_FAILURE;
+        assert_eq!(queue.next_to_send(quiet - Duration::from_millis(1)), None);
+        assert_eq!(queue.next_to_send(quiet), Some(b"AT+CSQ".to_vec()));
+    }
+
+    #[test]
+    fn ignored_lines_do_not_hold_the_next_call() {
+        let mut queue = queue_with(&["AT+COPS=?", "AT+CSQ"]);
+        let now = Instant::now();
+        let expired = now + Duration::from_millis(100);
+
+        queue.next_to_send(now);
+        queue.expire(expired);
+        queue.feed(
+            b"LOG modem: still searching\r\n",
+            expired + Duration::from_millis(250),
+        );
+
+        assert_eq!(
+            queue.next_to_send(expired + QUIET_AFTER_FAILURE),
+            Some(b"AT+CSQ".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_chatty_device_holds_the_next_call_back_for_a_bounded_time() {
+        let mut queue = queue_with(&["AT+COPS=?", "AT+CSQ"]);
+        let now = Instant::now();
+        let expired = now + Duration::from_millis(100);
+
+        queue.next_to_send(now);
+        queue.expire(expired);
+        let mut at = expired;
+        while at < expired + MAX_DRAIN {
+            queue.feed(b"+CREG: 2\r\n", at);
+            assert_eq!(queue.next_to_send(at), None);
+            at += Duration::from_millis(100);
+        }
+
+        assert_eq!(
+            queue.next_to_send(expired + MAX_DRAIN),
+            Some(b"AT+CSQ".to_vec())
+        );
+    }
+
+    #[test]
+    fn cancel_drops_the_matching_calls_and_drains_the_one_sent() {
         let mut queue = queue_with(&["a1", "b1", "a2"]);
         let now = Instant::now();
         queue.next_to_send(now);
 
-        assert_eq!(queue.cancel(|key| key.starts_with('a')), vec!["a1", "a2"]);
+        assert_eq!(
+            queue.cancel(now, |key| key.starts_with('a')),
+            vec!["a1", "a2"]
+        );
+        assert_eq!(queue.next_to_send(now), None);
+        assert_eq!(
+            queue.next_to_send(now + QUIET_AFTER_FAILURE),
+            Some(b"b1".to_vec())
+        );
+    }
+
+    #[test]
+    fn cancelling_a_call_not_yet_sent_lets_the_next_one_go_at_once() {
+        let mut queue = queue_with(&["a1", "b1"]);
+        let now = Instant::now();
+
+        assert_eq!(queue.cancel(now, |key| *key == "a1"), vec!["a1"]);
         assert_eq!(queue.next_to_send(now), Some(b"b1".to_vec()));
+    }
+
+    #[test]
+    fn only_a_rejected_call_is_not_worth_a_retry() {
+        assert!(WaitError::Timeout.retryable());
+        assert!(WaitError::ErrorLine(b"ERROR".to_vec()).retryable());
+        assert!(!WaitError::Rejected("invalid expected pattern".to_string()).retryable());
     }
 }

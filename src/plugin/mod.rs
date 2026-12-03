@@ -12,7 +12,7 @@ pub mod suite;
 use crate::infra::LogLevel;
 use crate::infra::logger::Logger;
 use crate::plugin::method_call::PluginMethodCallArgs;
-use bridge::PluginMethodCallGate;
+use bridge::PluginEngineGate;
 use method_call::{Entry, PluginMethodCall};
 use mlua::{Function, IntoLua, IntoLuaMulti, Lua, LuaOptions, Table, Value};
 use std::collections::HashSet;
@@ -160,13 +160,14 @@ impl Plugin {
         self.calls.remove(&method_id);
     }
 
-    pub fn calls(&self) -> &HashSet<u64> {
-        &self.calls
+    /// Gives up the method calls running now: their next request is refused.
+    pub fn disown_calls(&mut self) -> HashSet<u64> {
+        std::mem::take(&mut self.calls)
     }
 
     pub fn spawn_method_call(
         &mut self,
-        gate: PluginMethodCallGate,
+        gate: &mut PluginEngineGate,
         fn_name: &str,
         initial_args: impl for<'a> IntoLuaMulti<'a> + 'static,
         has_unpack: bool,
@@ -184,7 +185,7 @@ impl Plugin {
     /// method call running it.
     pub fn spawn_test_suite(
         &mut self,
-        gate: PluginMethodCallGate,
+        gate: &mut PluginEngineGate,
         tests: Vec<String>,
     ) -> Option<u64> {
         self.spawn(gate, "test", tests, Entry::TestSuite)
@@ -192,7 +193,7 @@ impl Plugin {
 
     fn spawn(
         &mut self,
-        gate: PluginMethodCallGate,
+        engine_gate: &mut PluginEngineGate,
         fn_name: &str,
         initial_args: impl for<'a> IntoLuaMulti<'a> + 'static,
         entry: Entry,
@@ -201,6 +202,7 @@ impl Plugin {
             return None;
         }
 
+        let gate = engine_gate.new_method_call_gate();
         let id = gate.id;
         PluginMethodCall::spawn(PluginMethodCallArgs {
             plugin_name: self.name.clone(),

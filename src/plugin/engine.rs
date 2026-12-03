@@ -1,8 +1,8 @@
 use super::{
     Plugin, PluginUnloadMode, RecvData,
-    bridge::{PluginEngineGate, PluginMethodCallGate},
+    bridge::PluginEngineGate,
     installed::Installed,
-    line_waiter::{LineWaiter, WaitQueue},
+    line_waiter::{LineWaiter, WaitError, WaitQueue},
     messages::{self, PluginExternalRequest, PluginMethodMessage, PluginResponse},
     rx_lines::RxLines,
     stdlib::{self, STDLIB},
@@ -22,7 +22,7 @@ use crate::{
 use chrono::Local;
 use regex::Regex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Deref,
     path::PathBuf,
     str::FromStr,
@@ -222,12 +222,13 @@ impl PluginEngine {
                         };
 
                         if let Some(plugin) = plugin_list.get_mut(&plugin_name) {
-                            plugin.spawn_method_call(
-                                engine_gate.new_method_call_gate(),
-                                "on_unload",
-                                (),
-                                false,
+                            stop_calls(
+                                &plugin.disown_calls(),
+                                &mut waits,
+                                [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                                &engine_gate,
                             );
+                            plugin.spawn_method_call(&mut engine_gate, "on_unload", (), false);
                             plugin.set_unload_mode(PluginUnloadMode::Reload);
 
                             continue 'plugin_engine_loop;
@@ -238,7 +239,7 @@ impl PluginEngine {
                         let plugin_name = Arc::new(plugin_name);
 
                         match Self::load_plugin(
-                            engine_gate.new_method_call_gate(),
+                            &mut engine_gate,
                             plugin_name.clone(),
                             filepath,
                             &mut plugin_list,
@@ -275,7 +276,7 @@ impl PluginEngine {
                             let Ok(source) = PathBuf::from_str(&filepath);
 
                             if let Err(err) = Self::load_plugin(
-                                engine_gate.new_method_call_gate(),
+                                &mut engine_gate,
                                 Arc::new(plugin_name.clone()),
                                 source,
                                 &mut plugin_list,
@@ -339,10 +340,9 @@ impl PluginEngine {
                         // folder. A missing file is fine (already gone); any other
                         // error is a non-fatal warning — the manifest, which drives
                         // auto-load, is already updated. A bundled stdlib file is
-                        // never deleted: `!plugin install` rejects reserved names,
-                        // so a manifest listing `scope`/`shell` can only come from a
-                        // hand-edited file, and losing a user-customized `scope.lua`
-                        // to it would be a nasty surprise (the manifest entry is
+                        // never deleted: a manifest can only list `scope`/`shell`
+                        // when hand-edited, and the library belongs to every loaded
+                        // plugin, not to the one uninstalled (the manifest entry is
                         // still cleaned above).
                         let staged_name = format!("{}.lua", plugin_name);
                         let is_stdlib = STDLIB.iter().any(|(lib, _)| *lib == staged_name);
@@ -385,12 +385,13 @@ impl PluginEngine {
                             continue 'plugin_engine_loop;
                         };
 
-                        plugin.spawn_method_call(
-                            engine_gate.new_method_call_gate(),
-                            "on_unload",
-                            (),
-                            false,
+                        stop_calls(
+                            &plugin.disown_calls(),
+                            &mut waits,
+                            [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                            &engine_gate,
                         );
+                        plugin.spawn_method_call(&mut engine_gate, "on_unload", (), false);
                         plugin.set_unload_mode(PluginUnloadMode::Unload);
                     }
                     PluginEngineCommand::UserCommand {
@@ -411,17 +412,12 @@ impl PluginEngine {
                             continue 'plugin_engine_loop;
                         }
 
-                        plugin.spawn_method_call(
-                            engine_gate.new_method_call_gate(),
-                            &command,
-                            options,
-                            true,
-                        );
+                        plugin.spawn_method_call(&mut engine_gate, &command, options, true);
                     }
                     PluginEngineCommand::SerialConnected { port, baudrate } => {
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
-                                engine_gate.new_method_call_gate(),
+                                &mut engine_gate,
                                 "on_serial_connect",
                                 [port.clone(), baudrate.to_string()],
                                 true,
@@ -432,7 +428,7 @@ impl PluginEngine {
                         rx_lines.reset();
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
-                                engine_gate.new_method_call_gate(),
+                                &mut engine_gate,
                                 "on_serial_disconnect",
                                 [port.clone(), baudrate.to_string()],
                                 true,
@@ -442,7 +438,7 @@ impl PluginEngine {
                     PluginEngineCommand::RttConnected { target, channel } => {
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
-                                engine_gate.new_method_call_gate(),
+                                &mut engine_gate,
                                 "on_rtt_connect",
                                 [target.clone(), channel.to_string()],
                                 true,
@@ -453,7 +449,7 @@ impl PluginEngine {
                         rx_lines.reset();
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
-                                engine_gate.new_method_call_gate(),
+                                &mut engine_gate,
                                 "on_rtt_disconnect",
                                 [target.clone(), channel.to_string()],
                                 true,
@@ -485,9 +481,7 @@ impl PluginEngine {
                         let Some(plugin) = plugin_list.get_mut(&selection.plugin) else {
                             continue 'plugin_engine_loop;
                         };
-                        match plugin
-                            .spawn_test_suite(engine_gate.new_method_call_gate(), selection.tests)
-                        {
+                        match plugin.spawn_test_suite(&mut engine_gate, selection.tests) {
                             Some(method_id) => {
                                 running_suites.insert(selection.plugin, method_id);
                             }
@@ -535,16 +529,14 @@ impl PluginEngine {
                 // Deprecated: gets the message in whatever shape the interface
                 // published it, which differs between the TUI and headless.
                 for plugin in plugin_list.values_mut() {
+                    if !plugin.defines(hooks.legacy) {
+                        continue;
+                    }
                     let data = RecvData {
                         bytes: rx_msg.message.clone(),
                         as_string: plugin.recv_as_string(),
                     };
-                    plugin.spawn_method_call(
-                        engine_gate.new_method_call_gate(),
-                        hooks.legacy,
-                        data,
-                        false,
-                    );
+                    plugin.spawn_method_call(&mut engine_gate, hooks.legacy, data, false);
                 }
 
                 // The two hooks below see the same stream in both modes. They
@@ -556,12 +548,7 @@ impl PluginEngine {
                         continue;
                     }
                     for &byte in rx_msg.message.iter() {
-                        plugin.spawn_method_call(
-                            engine_gate.new_method_call_gate(),
-                            hooks.byte,
-                            byte,
-                            false,
-                        );
+                        plugin.spawn_method_call(&mut engine_gate, hooks.byte, byte, false);
                     }
                 }
 
@@ -581,7 +568,7 @@ impl PluginEngine {
                     let as_string = plugin.recv_as_string();
                     for line in framed.lines.iter() {
                         plugin.spawn_method_call(
-                            engine_gate.new_method_call_gate(),
+                            &mut engine_gate,
                             hooks.line,
                             RecvData {
                                 bytes: line.clone(),
@@ -593,7 +580,7 @@ impl PluginEngine {
                 }
 
                 for line in framed.lines.iter() {
-                    if let Some((method_id, result)) = waits.feed(line) {
+                    if let Some((method_id, result)) = waits.feed(line, Instant::now()) {
                         engine_gate.respond(method_id, PluginResponse::SendAndWait(result));
                     }
                 }
@@ -705,7 +692,7 @@ impl PluginEngine {
             if let Some(method_id) = waits.expire(Instant::now()) {
                 engine_gate.respond(
                     method_id,
-                    PluginResponse::SendAndWait(Err("timeout".to_string())),
+                    PluginResponse::SendAndWait(Err(WaitError::Timeout)),
                 );
             }
 
@@ -951,7 +938,7 @@ impl PluginEngine {
                                 "Plugin requested :{module}.send_and_wait but the active interface is not {module}."
                             );
                             warning!(private.logger, "{}", err);
-                            Some(PluginResponse::SendAndWait(Err(err)))
+                            Some(PluginResponse::SendAndWait(Err(WaitError::Rejected(err))))
                         } else {
                             match LineWaiter::new(&spec) {
                                 Ok(waiter) => {
@@ -959,7 +946,9 @@ impl PluginEngine {
                                     send_next_wait(&mut waits, &private);
                                     None
                                 }
-                                Err(err) => Some(PluginResponse::SendAndWait(Err(err))),
+                                Err(err) => {
+                                    Some(PluginResponse::SendAndWait(Err(WaitError::Rejected(err))))
+                                }
                             }
                         }
                     }
@@ -982,23 +971,16 @@ impl PluginEngine {
                     }
                     messages::PluginExternalRequest::Finish { fn_name } => {
                         if fn_name.as_str() == "on_unload" {
-                            let calls = plugin.calls().clone();
-                            for method_id in waits.cancel(|method_id| calls.contains(method_id)) {
-                                engine_gate.respond(method_id, PluginResponse::Unloaded);
-                            }
-                            for reqs in [&mut interface_recv_reqs, &mut rtt_read_reqs] {
-                                reqs.retain(|req| {
-                                    if !calls.contains(&req.method_id) {
-                                        return true;
-                                    }
-                                    engine_gate.respond(req.method_id, PluginResponse::Unloaded);
-                                    false
-                                });
-                            }
+                            stop_calls(
+                                &plugin.disown_calls(),
+                                &mut waits,
+                                [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                                &engine_gate,
+                            );
 
                             if let PluginUnloadMode::Reload = plugin.unload_mode() {
                                 match Self::load_plugin(
-                                    engine_gate.new_method_call_gate(),
+                                    &mut engine_gate,
                                     plugin_name.clone(),
                                     plugin.filepath(),
                                     &mut plugin_list,
@@ -1046,8 +1028,11 @@ impl PluginEngine {
                         InterfaceType::Rtt => "on_rtt_send",
                         InterfaceType::Serial => "on_serial_send",
                     };
+                    if !plugin.defines(fn_name) {
+                        continue;
+                    }
                     plugin.spawn_method_call(
-                        engine_gate.new_method_call_gate(),
+                        &mut engine_gate,
                         fn_name,
                         tx_msg.message.clone(),
                         false,
@@ -1095,7 +1080,7 @@ impl PluginEngine {
             // re-stages (a no-op when source == dest) and loads it.
             let source = dir.join(format!("{}.lua", name));
             match Self::load_plugin(
-                engine_gate.new_method_call_gate(),
+                engine_gate,
                 Arc::new(name.clone()),
                 source,
                 plugin_list,
@@ -1111,7 +1096,7 @@ impl PluginEngine {
     }
 
     async fn load_plugin(
-        gate: PluginMethodCallGate,
+        gate: &mut PluginEngineGate,
         plugin_name: Arc<String>,
         filepath: PathBuf,
         plugin_list: &mut HashMap<Arc<String>, Plugin>,
@@ -1166,6 +1151,28 @@ impl PluginEngine {
         plugin_list.insert(plugin_name.clone(), plugin);
 
         Ok(())
+    }
+}
+
+/// Answers `Unloaded` to every request of `calls` still waiting in the
+/// engine, which stops those calls.
+fn stop_calls(
+    calls: &HashSet<u64>,
+    waits: &mut WaitQueue<u64>,
+    reqs: [&mut Vec<PluginMethodMessage<PluginExternalRequest>>; 2],
+    gate: &PluginEngineGate,
+) {
+    for method_id in waits.cancel(Instant::now(), |method_id| calls.contains(method_id)) {
+        gate.respond(method_id, PluginResponse::Unloaded);
+    }
+    for reqs in reqs {
+        reqs.retain(|req| {
+            if !calls.contains(&req.method_id) {
+                return true;
+            }
+            gate.respond(req.method_id, PluginResponse::Unloaded);
+            false
+        });
     }
 }
 
@@ -1667,5 +1674,120 @@ return M
             "{:#?}",
             rig.seen
         );
+    }
+
+    const BAD_CALL_PLUGIN: &str = r#"
+local scope = require("scope")
+
+local M = {}
+
+function M.test_bad()
+    scope.log.info(nil)
+end
+
+function M.test_good() end
+
+return M
+"#;
+
+    #[test]
+    fn a_library_call_the_engine_rejects_fails_only_its_test() {
+        let mut rig = Rig::new("bad-call");
+        rig.load("modem", BAD_CALL_PLUGIN);
+
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed");
+
+        let report = rig.report("[modem:test]");
+        assert!(
+            report[0] == "[modem:test] bad: 7: :log.info: Cannot get second table entry as String",
+            "{:#?}",
+            rig.seen
+        );
+        assert_eq!(
+            report[1..],
+            [
+                "[modem:test] [1/2] bad: fail",
+                "[modem:test] [2/2] good: pass",
+                "[modem:test] 1 passed, 1 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    const BYE_PLUGIN: &str = r#"
+local scope = require("scope")
+
+local M = { config = { send_prefix = "modem at" } }
+
+function M.test_silent()
+    scope.serial.send_and_wait("AT+SILENT", "OK", 60000)
+end
+
+function M.on_unload()
+    local lines = scope.serial.send_and_wait("AT+CGATT?")
+    scope.log.info("bye: " .. tostring(lines and lines[1]))
+end
+
+return M
+"#;
+
+    #[test]
+    fn on_unload_reaches_the_device_while_a_suite_waits() {
+        let mut rig = Rig::new("unload-talks");
+        rig.load("modem", BYE_PLUGIN);
+        rig.test(&["modem"]);
+        rig.wait_until("AT+SILENT on the wire", |rig| {
+            rig.sent.contains(&b"modem at AT+SILENT\r\n".to_vec())
+        });
+
+        rig.send(PluginEngineCommand::UnloadPlugin {
+            plugin_name: "modem".to_string(),
+        });
+        rig.wait_for_log("[modem:on_unload] bye: +CGATT: 1");
+
+        assert!(
+            rig.seen
+                .iter()
+                .any(|line| line == "[modem:test] Stopped: the plugin was unloaded"),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    const INVALID_PATTERN_PLUGIN: &str = r#"
+local scope = require("scope")
+local test = scope.test
+
+local M = {}
+
+function M.test_invalid()
+    local lines, err = scope.serial.send_and_wait("AT", { expected = "(", retries = 3, retry_interval = 60000 })
+    test.assert_eq(lines, nil)
+    test.assert(err:find("invalid expected pattern"), err)
+end
+
+return M
+"#;
+
+    #[test]
+    fn a_call_with_an_invalid_pattern_fails_without_retries() {
+        let mut rig = Rig::new("invalid-pattern");
+        rig.load("modem", INVALID_PATTERN_PLUGIN);
+
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed");
+
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] [1/1] invalid: pass",
+                "[modem:test] 1 passed, 0 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+        assert!(rig.sent.is_empty(), "{:?}", rig.sent);
     }
 }

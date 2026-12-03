@@ -14,7 +14,7 @@ Ok, you already know what is a plugin, and now you may be wondering: **What I ca
 
 Plugins rely on the standard libraries — [scope.lua](scope.lua), [shell.lua](shell.lua) and the codecs in [codec/](codec) — which provide the `require("scope")`, `require("shell")` and `require("codec.at")` modules used throughout this guide.
 
-You don't need to copy them next to your plugin. When you load a plugin, `Scope` copies it into `<config_dir>/scope/plugins/` (e.g. `~/.config/scope/plugins/`) and writes the standard libraries there alongside it, so `require(...)` resolves automatically. The standard libraries belong to the `Scope` version you run: a copy that differs from it is **rewritten on every load**, so don't edit them there. Because your plugin is loaded from that directory, `reload` re-copies it from the original path — keep editing the file you loaded and reload as usual. (Both libraries also live in the `plugins` folder of the `Scope` repository if you want to read them.)
+You don't need to copy them next to your plugin. When you load a plugin, `Scope` copies it into `<config_dir>/scope/plugins/` (e.g. `~/.config/scope/plugins/`) and writes the standard libraries there alongside it, so `require(...)` resolves automatically. The standard libraries belong to the `Scope` version you run: a copy that differs from it is **rewritten on every load**, so don't edit them there. Because your plugin is loaded from that directory, `reload` re-copies it from the original path — keep editing the file you loaded and reload as usual. (These libraries also live in the `plugins` folder of the `Scope` repository if you want to read them.)
 
 ## Getting Started
 
@@ -953,11 +953,11 @@ Sends `msg` and waits for the device to answer with a line matching `expected`. 
 - Returns: `lines, matched`
     - `lines`: the lines received between the send and the expected line, as strings without their `\r\n`.
     - `matched`: the expected line itself.
-- On timeout, or when a line matches `config.error_pattern`, it returns `nil` and the reason: `"timeout"` or the error line. With `config.retries`, it first sends the message again, `config.retry_interval` milliseconds later, as long as the error line matches `config.retry_pattern` (any failure, without it).
+- On timeout, or when a line matches `config.error_pattern`, it returns `nil` and the reason: `"timeout"` or the error line. With `config.retries`, it first sends the message again, `config.retry_interval` milliseconds later, as long as the error line matches `config.retry_pattern` (without it, after any timeout or error line). A call that cannot be made, such as one with an invalid pattern or on the wrong interface, returns `nil` and the reason at once, without a retry.
 
 Each received line is cleaned before it is matched or returned: ANSI color codes are removed, then every match of `config.strip_msg`, and trailing spaces. A line is then left out when it is empty, when it is the device's echo of what was sent (the message itself, or a line ending with a space and the message, as after a shell prompt; turn this off with `ignore_echo = false`), or when it matches `config.ignore_msg`.
 
-Only one `send_and_wait` is on the wire at a time, whichever plugin calls it: a call made while another one waits is sent once that one ends, and its timeout starts when it is sent. A reply therefore always answers the call that sent its command.
+Only one `send_and_wait` is on the wire at a time, whichever plugin calls it: a call made while another one waits is sent once that one ends, and its timeout starts when it is sent. After a call ends without its reply (a timeout, or the plugin being unloaded), the next one is sent only once the device has stayed quiet for 300 ms, or after 5 s at most; what the device sends meanwhile is dropped, so a reply that comes shortly after its timeout does not answer the next call. A reply that comes later than that still can, so give a slow command (like `AT+COPS=?`) a timeout long enough for its answer.
 
 The patterns are regular expressions (the same syntax as [Regex](#regex)) that must match the **whole** line, except `strip_msg`, which removes every match: `"OK"` matches `OK`, but not `+CPBR: 1,"BOOK"`. Write `.*` to match part of a line, e.g. `"\\+CME ERROR: .*"`.
 
@@ -1022,7 +1022,7 @@ The asserts live in the `test` module of the standard library. A failed assert s
 | `test.assert_re(value, pattern, msg)` | `value` does not match the regex `pattern` as a whole |
 | `test.skip(reason)` | always: stops the test and reports it as skipped |
 
-`msg` is optional. A Lua error raised by the test (`error(...)`, Lua's own `assert`, indexing `nil`…) also fails it.
+`msg` is optional. A Lua error raised by the test (`error(...)`, Lua's own `assert`, indexing `nil`, a library call with an argument it cannot take such as `log.info(nil)`…) also fails it.
 
 Four optional functions run around the tests:
 

@@ -136,13 +136,16 @@ impl PluginMethodCall {
             Err(err) => return Err(err.to_string()),
         };
 
-        let plugin_req: PluginRequest = PluginRequest::from_table(
+        let req_id: String = plugin_req.get(1).unwrap_or_default();
+        let plugin_req = match PluginRequest::from_table(
             plugin_req,
             (*self.plugin_name).clone(),
             (*self.fn_name).clone(),
             self.id,
-        )
-        .map_err(|err: String| err.to_string())?;
+        ) {
+            Ok(plugin_req) => plugin_req,
+            Err(err) => return Self::rejected(lua, &req_id, err).map(Some),
+        };
 
         let rsp = match plugin_req {
             PluginRequest::Internal(internal_req) => {
@@ -231,6 +234,18 @@ impl PluginMethodCall {
         }
     }
 
+    /// The value to resume the coroutine with when its request is invalid:
+    /// `scope.lua` raises it as a Lua error at the call, where `pcall` (a test
+    /// suite's included) can catch it.
+    fn rejected<'a>(lua: &'a Lua, req_id: &str, err: String) -> Result<Table<'a>, String> {
+        let table = lua.create_table().map_err(|err| err.to_string())?;
+        table
+            .set("__error", format!("{req_id}: {err}"))
+            .map_err(|err| err.to_string())?;
+
+        Ok(table)
+    }
+
     fn rsp_decode<'a>(&self, lua: &'a Lua, rsp: PluginResponse) -> Result<Table<'a>, String> {
         let table = lua.create_table().map_err(|err| err.to_string())?;
 
@@ -317,7 +332,12 @@ impl PluginMethodCall {
                     .map_err(|err| err.to_string())?;
             }
             PluginResponse::SendAndWait(Err(err)) => {
-                table.set("err", err).map_err(|err| err.to_string())?;
+                table
+                    .set("err", err.message())
+                    .map_err(|err| err.to_string())?;
+                table
+                    .set("retryable", err.retryable())
+                    .map_err(|err| err.to_string())?;
             }
             PluginResponse::RttRead { err, data } => {
                 if err.is_empty() {

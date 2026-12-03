@@ -526,6 +526,11 @@ local function encode_param(value)
     elseif type(value) == "boolean" then
         return value and "1" or "0"
     elseif type(value) == "string" then
+        -- A 27.007 string parameter is delimited by double quotes and has no
+        -- escape for one inside it.
+        if value:find('"', 1, true) then
+            error("at.encode: a string parameter cannot contain a double quote: " .. value, 3)
+        end
         return '"' .. value .. '"'
     end
 

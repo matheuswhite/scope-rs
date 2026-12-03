@@ -23,11 +23,23 @@ pub fn provision(dir: &Path) -> Result<(), String> {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("Cannot create {:?}: {}", parent, err))?;
         }
-        std::fs::write(&path, contents)
-            .map_err(|err| format!("Cannot write {:?}: {}", path, err))?;
+        write_whole(&path, contents.as_bytes())?;
     }
 
     Ok(())
+}
+
+/// Replaces `path` with `contents` in one step, so that another scope loading
+/// a plugin from the same directory never reads a half-written module.
+fn write_whole(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+
+    std::fs::write(&temp, contents).map_err(|err| format!("Cannot write {:?}: {}", temp, err))?;
+    std::fs::rename(&temp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        format!("Cannot replace {:?}: {}", path, err)
+    })
 }
 
 #[cfg(test)]
@@ -117,6 +129,29 @@ mod tests {
         if let Err(err) = lua.load(chunk).exec() {
             panic!("{err}");
         }
+    }
+
+    #[test]
+    fn provision_replaces_a_stale_module_and_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join("scope-stdlib-test-provision");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("codec")).unwrap();
+        std::fs::write(dir.join("codec").join("at.lua"), "-- OLD").unwrap();
+
+        super::provision(&dir).unwrap();
+
+        for (name, contents) in super::STDLIB {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *contents);
+        }
+        for sub in [dir.clone(), dir.join("codec")] {
+            let leftovers = std::fs::read_dir(&sub)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(leftovers, 0, "{sub:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -361,14 +396,14 @@ mod tests {
                 return sent, sleeps, out.results
             end
 
-            local busy = { err = "script is already running" }
+            local busy = { err = "script is already running", retryable = true }
             local sent, sleeps, results = attempts({ busy, busy, { lines = { "x" }, matched = "OK" } })
             expect_eq({ sent, sleeps, results }, { 3, { 250, 250 }, { { "x" }, "OK" } })
 
             sent, sleeps, results = attempts({ busy, busy, busy })
             expect_eq({ sent, results }, { 3, { nil, "script is already running" } })
 
-            sent, sleeps, results = attempts({ { err = "timeout" } })
+            sent, sleeps, results = attempts({ { err = "timeout", retryable = true } })
             expect_eq({ sent, results }, { 1, { nil, "timeout" } })
         "#);
     }
@@ -382,12 +417,82 @@ mod tests {
             local out = drive(function() return scope.serial.send_and_wait("AT") end, {
                 [":serial.send_and_wait"] = function()
                     sent = sent + 1
-                    return { err = "timeout" }
+                    return { err = "timeout", retryable = true }
                 end,
                 [":sys.sleep"] = function() return {} end,
             })
 
             expect_eq({ sent, out.results }, { 2, { nil, "timeout" } })
+        "#);
+    }
+
+    #[test]
+    fn a_call_that_cannot_be_made_is_not_retried() {
+        run(r#"
+            load_plugin([[ return { config = { retries = 3 } } ]])
+
+            local sent = 0
+            local out = drive(function() return scope.serial.send_and_wait("AT") end, {
+                [":serial.send_and_wait"] = function()
+                    sent = sent + 1
+                    return { err = "invalid expected pattern \"(\"", retryable = false }
+                end,
+            })
+
+            expect_eq({ sent, out.results }, { 1, { nil, "invalid expected pattern \"(\"" } })
+        "#);
+    }
+
+    #[test]
+    fn options_and_a_third_argument_cannot_be_mixed() {
+        run(r#"
+            load_plugin("return {}")
+
+            local ok, err = pcall(drive, function()
+                scope.serial.send_and_wait("AT", { expected = "OK" }, 5000)
+            end)
+            assert(not ok and err:find("give the timeout in the options table"), err)
+        "#);
+    }
+
+    #[test]
+    fn a_request_the_engine_rejects_raises_at_the_call() {
+        run(r#"
+            local reject = function(req) return { __error = req[1] .. ": Cannot get second table entry as bytes" } end
+
+            local out = drive(function()
+                return pcall(scope.serial.send, { 300 })
+            end, { [":serial.send"] = reject })
+            expect_eq(out.results, { false, ":serial.send: Cannot get second table entry as bytes" })
+
+            out = drive(function()
+                return pcall(require("shell").run, "ls")
+            end, { [":shell.run"] = reject })
+            expect_eq(out.results, { false, ":shell.run: Cannot get second table entry as bytes" })
+        "#);
+    }
+
+    #[test]
+    fn a_rejected_call_fails_only_its_test() {
+        run(r#"
+            local plugin = load_plugin([[
+                local scope = require("scope")
+                local M = {}
+                function M.test_bad() scope.serial.send({ 300 }) end
+                function M.test_good() end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {
+                [":serial.send"] = function() return { __error = ":serial.send: not a list of bytes" } end,
+            }, plugin, { "test_bad", "test_good" })
+
+            expect_eq(out.logs, {
+                "error: bad: 3: :serial.send: not a list of bytes",
+                "error: [1/2] bad: fail",
+                "success: [2/2] good: pass",
+                "error: 1 passed, 1 failed, 0 skipped",
+            })
         "#);
     }
 
@@ -799,6 +904,9 @@ mod tests {
             expect_eq(at.encode("+CFUN", 1.0, true), "AT+CFUN=1,1")
             expect_eq(at.encode_read("+COPS"), "AT+COPS?")
             expect_eq(at.encode_test("+COPS"), "AT+COPS=?")
+
+            local ok, err = pcall(at.encode, "+CGDCONT", 1, "IP", 'a"b')
+            assert(not ok and err:find("a string parameter cannot contain a double quote"), err)
         "#);
     }
 }

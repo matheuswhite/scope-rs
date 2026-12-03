@@ -67,6 +67,16 @@ local function config(key)
     return CONFIG_DEFAULTS[key]
 end
 
+--- Yields `req` to the engine and returns its response, or raises the reason
+--- the engine rejected it, at `level` (by default the caller of the caller).
+local function request(req, level)
+    local res = coroutine.yield(req)
+    if type(res) == "table" and res.__error ~= nil then
+        error(res.__error, level or 3)
+    end
+    return res
+end
+
 local function recv_data(data)
     if config("recv_as_string") then
         return M.fmt.to_str(data)
@@ -156,36 +166,36 @@ function M.fmt.split(str, sep, max)
 end
 
 function M.log.debug(msg)
-    coroutine.yield({ ":log.debug", msg })
+    request({ ":log.debug", msg })
 end
 
 function M.log.info(msg)
-    coroutine.yield({ ":log.info", msg })
+    request({ ":log.info", msg })
 end
 
 function M.log.success(msg)
-    coroutine.yield({ ":log.success", msg })
+    request({ ":log.success", msg })
 end
 
 function M.log.warning(msg)
-    coroutine.yield({ ":log.warning", msg })
+    request({ ":log.warning", msg })
 end
 
 function M.log.error(msg)
-    coroutine.yield({ ":log.error", msg })
+    request({ ":log.error", msg })
 end
 
 function M.serial.info()
-    local res = coroutine.yield({ ":serial.info" })
+    local res = request({ ":serial.info" })
     return res.port, res.baud_rate
 end
 
 function M.serial.send(msg)
-    coroutine.yield({ ":serial.send", bytes_arg("serial.send", msg, 2) })
+    request({ ":serial.send", bytes_arg("serial.send", msg, 2) })
 end
 
 function M.serial.recv(opts)
-    local res = coroutine.yield({ ":serial.recv", opts })
+    local res = request({ ":serial.recv", opts })
     return res.err, recv_data(res.data)
 end
 
@@ -213,6 +223,9 @@ local function send_and_wait(interface, msg, expected, timeout_ms)
 
     local given = { expected = expected, timeout = timeout_ms }
     if type(expected) == "table" then
+        if timeout_ms ~= nil then
+            fail("give the timeout in the options table, not as a third argument")
+        end
         given = expected
         for option in pairs(given) do
             if WAIT_OPTIONS[option] == nil then
@@ -273,7 +286,7 @@ local function send_and_wait(interface, msg, expected, timeout_ms)
         text = o.send_prefix .. (o.send_prefix:match("%s$") and "" or " ") .. text
     end
 
-    local request = {
+    local request_opts = {
         message = text .. o.line_ending,
         expected = o.expected,
         timeout_ms = o.timeout,
@@ -289,12 +302,15 @@ local function send_and_wait(interface, msg, expected, timeout_ms)
             M.sys.sleep_ms(o.retry_interval)
         end
 
-        local res = coroutine.yield({ ":" .. fn_name, request })
+        local res = request({ ":" .. fn_name, request_opts }, 4)
         if res.err == nil then
             return res.lines, res.matched
         end
 
         err = res.err
+        if not res.retryable then
+            break
+        end
         if o.retry_pattern ~= nil and not M.re.match(err, "^(?:" .. o.retry_pattern .. ")$") then
             break
         end
@@ -309,16 +325,16 @@ function M.serial.send_and_wait(msg, expected, timeout_ms)
 end
 
 function M.rtt.info()
-    local res = coroutine.yield({ ":rtt.info" })
+    local res = request({ ":rtt.info" })
     return res.target, res.channel
 end
 
 function M.rtt.send(msg)
-    coroutine.yield({ ":rtt.send", bytes_arg("rtt.send", msg, 2) })
+    request({ ":rtt.send", bytes_arg("rtt.send", msg, 2) })
 end
 
 function M.rtt.recv(opts)
-    local res = coroutine.yield({ ":rtt.recv", opts })
+    local res = request({ ":rtt.recv", opts })
     return res.err, recv_data(res.data)
 end
 
@@ -328,7 +344,7 @@ function M.rtt.send_and_wait(msg, expected, timeout_ms)
 end
 
 function M.rtt.read(opts)
-    local res = coroutine.yield({ ":rtt.read", opts })
+    local res = request({ ":rtt.read", opts })
     return res.err, res.data
 end
 
@@ -341,7 +357,7 @@ function M.sys.os_name()
 end
 
 function M.sys.sleep_ms(time)
-    coroutine.yield({ ":sys.sleep", time })
+    request({ ":sys.sleep", time })
 end
 
 local function ord(idx)
@@ -397,7 +413,7 @@ function M.sys.parse_args(args)
 end
 
 function M.re.literal(str)
-    local res = coroutine.yield({ ":re.literal", str })
+    local res = request({ ":re.literal", str })
     return res.literal
 end
 
@@ -412,7 +428,7 @@ function M.re.matches(str, ...)
         pattern_table[args[i]] = args[i + 1]
     end
 
-    local res = coroutine.yield({ ":re.matches", str, pattern_list })
+    local res = request({ ":re.matches", str, pattern_list })
     local fn_name = res.fn_name
     if fn_name ~= nil then
         local fn = pattern_table[fn_name]
@@ -421,7 +437,7 @@ function M.re.matches(str, ...)
 end
 
 function M.re.match(str, pattern)
-    local res = coroutine.yield({ ":re.match", str, pattern })
+    local res = request({ ":re.match", str, pattern })
     return res.is_match
 end
 

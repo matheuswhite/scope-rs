@@ -52,10 +52,7 @@ impl PluginEngineGate {
         }
     }
 
-    /// Forgets the method call `method_id`, and every call whose gate was
-    /// dropped without running.
     pub fn finished(&mut self, method_id: u64) {
         self.calls.remove(&method_id);
-        self.calls.retain(|_, call| !call.is_closed());
     }
 }
