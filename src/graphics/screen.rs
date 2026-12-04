@@ -1,7 +1,7 @@
 use crate::{
     graphics::{
         ansi::ANSI,
-        buffer::{Buffer, BufferLine, BufferPosition, timestamp_fmt},
+        buffer::{Buffer, BufferLine, BufferPosition, LineBytes, timestamp_fmt},
         graphics_task::SaveStats,
         palette::Palette,
         selection::{Selection, SelectionPosition},
@@ -25,7 +25,19 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 pub struct Screen {
+    /// Top of the viewport: `position.line` is the buffer line it starts on
+    /// (`position.column` is unused, since lines wrap instead of scrolling
+    /// sideways) and [`Screen::row`] how many of that line's wrapped rows are
+    /// scrolled off above it.
     position: BufferPosition,
+    /// Wrapped rows of `position.line` that sit above the viewport. Nonzero
+    /// only while reading a line taller than the screen, or when the bottom of
+    /// the history is a line that wraps: the viewport then starts mid-line so
+    /// the last row ends on the last line of the pane.
+    row: usize,
+    /// Mirror of the graphics task's log level: a log line above it is not
+    /// drawn, so it must not take rows either.
+    log_level: LogLevel,
     auto_scroll: bool,
     mode: ScreenMode,
     decoder: ScreenDecoder,
@@ -60,6 +72,8 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             position: Default::default(),
+            row: 0,
+            log_level: LogLevel::Debug,
             auto_scroll: true,
             mode: ScreenMode::Normal,
             decoder: ScreenDecoder::default(),
@@ -89,10 +103,210 @@ impl Screen {
     const CONTENT_OFFSET_X: usize = 2 + 12; /* border space + timestamp space */
     const CONTENT_OFFSET_Y: usize = 1;
 
-    fn clamp_position(&mut self, max_main_axis: usize) {
-        self.position.line = self.position.line.clamp(0, max_main_axis);
-        if self.position.line == max_main_axis {
+    /// Width of the border, the timestamp and the space after it, i.e. the
+    /// first screen column of a line's text.
+    const TIMESTAMP_WIDTH: usize = Self::CONTENT_OFFSET_X - 1;
+
+    /// Rows of the pane that hold lines, border excluded.
+    fn visible_height(&self) -> usize {
+        self.size.height.saturating_sub(2) as usize
+    }
+
+    /// Columns a line's text can use before it wraps: what is left of the pane
+    /// once the left border, the timestamp and the right border (which carries
+    /// the scrollbar) are taken out.
+    fn content_width(&self) -> usize {
+        (self.size.width as usize)
+            .saturating_sub(Self::CONTENT_OFFSET_X + 1)
+            .max(1)
+    }
+
+    /// Splits `len` characters into rows of at most `width`, as `(start, end)`
+    /// character ranges. An empty line is still one (blank) row.
+    fn wrap(len: usize, width: usize) -> Vec<(usize, usize)> {
+        if len == 0 {
+            return vec![(0, 0)];
+        }
+
+        (0..len)
+            .step_by(width.max(1))
+            .map(|start| (start, (start + width.max(1)).min(len)))
+            .collect()
+    }
+
+    /// Whether `line` is drawn at all: a log line above the log level is not.
+    fn is_shown(&self, line: &BufferLine<LineBytes>) -> bool {
+        line.level
+            .is_none_or(|level| level as u32 <= self.log_level as u32)
+    }
+
+    fn decode_line(&self, line: &BufferLine<LineBytes>) -> BufferLine<String> {
+        let decoder = if line.level.is_some() {
+            ScreenDecoder::utf8(self.decoder.hex_format())
+        } else {
+            self.decoder
+        };
+
+        line.decode(decoder)
+    }
+
+    /// `line` as the screen shows it, timestamp included but not yet wrapped,
+    /// with `selection` painted on it.
+    fn styled_line(
+        &self,
+        line: &BufferLine<LineBytes>,
+        selection: Option<&Selection>,
+    ) -> Line<'static> {
+        self.mode
+            .to_lines(
+                vec![self.decode_line(line)],
+                selection,
+                &self.bookmarks,
+                self.current_bookmark,
+                self.decoder.hex_format(),
+                self.decoder.is_hex(),
+                self.special_characters_visible,
+            )
+            .pop()
+            .expect("one line in, one line out")
+    }
+
+    /// The rows `line` takes on screen, as character ranges of its text — empty
+    /// when the line is not shown. This is the one place the wrapping is
+    /// decided, so drawing, scrolling and the mouse can never disagree on it.
+    fn layout(&self, line: &BufferLine<LineBytes>) -> Vec<(usize, usize)> {
+        if !self.is_shown(line) {
+            return vec![];
+        }
+
+        let styled = self.styled_line(line, None);
+        let len = styled
+            .spans
+            .iter()
+            .skip(2) // the timestamp and the space after it
+            .map(|span| span.content.chars().count())
+            .sum();
+
+        Self::wrap(len, self.content_width())
+    }
+
+    fn rows_in(&self, buffer: &Buffer, line: usize) -> usize {
+        buffer
+            .get_range(line, line + 1)
+            .next()
+            .map_or(0, |line| self.layout(line).len())
+    }
+
+    /// The viewport one row up, or `None` at the very top of the history.
+    fn step_up(&self, buffer: &Buffer, (line, row): (usize, usize)) -> Option<(usize, usize)> {
+        if row > 0 {
+            return Some((line, row - 1));
+        }
+
+        (0..line)
+            .rev()
+            .find_map(|prev| match self.rows_in(buffer, prev) {
+                0 => None,
+                rows => Some((prev, rows - 1)),
+            })
+    }
+
+    /// The viewport one row down, or `None` when no line follows.
+    fn step_down(&self, buffer: &Buffer, (line, row): (usize, usize)) -> Option<(usize, usize)> {
+        if row + 1 < self.rows_in(buffer, line) {
+            return Some((line, row + 1));
+        }
+
+        (line + 1..buffer.len())
+            .find_map(|next| (self.rows_in(buffer, next) > 0).then_some((next, 0)))
+    }
+
+    /// Where the viewport starts when it sits at the bottom of the history: the
+    /// last row of the last line is the last row of the pane. This is the
+    /// largest valid scroll position, in `(line, row)`.
+    fn max_scroll(&self, buffer: &Buffer) -> (usize, usize) {
+        let height = self.visible_height();
+        let mut below = 0;
+
+        for line in (0..buffer.len()).rev() {
+            let rows = self.rows_in(buffer, line);
+            if rows == 0 {
+                continue;
+            }
+            if below + rows >= height {
+                return (line, below + rows - height);
+            }
+            below += rows;
+        }
+
+        (0, 0)
+    }
+
+    fn top(&self) -> (usize, usize) {
+        (self.position.line, self.row)
+    }
+
+    fn set_top(&mut self, (line, row): (usize, usize)) {
+        self.position.line = line;
+        self.position.column = 0;
+        self.row = row;
+    }
+
+    /// Whether there is anything to scroll to: false while the history fits.
+    pub fn can_scroll(&self, buffer: &Buffer) -> bool {
+        self.max_scroll(buffer) != (0, 0)
+    }
+
+    /// Moves the viewport back inside the valid range (and onto a row its line
+    /// actually has). Landing on the bottom turns auto-scroll back on.
+    fn clamp_position(&mut self, buffer: &Buffer) {
+        let max = self.max_scroll(buffer);
+
+        if self.top() >= max {
+            self.set_top(max);
+        } else {
+            let rows = self.rows_in(buffer, self.position.line);
+            self.row = self.row.min(rows.saturating_sub(1));
+        }
+
+        if self.top() == max {
             self.auto_scroll = true;
+        }
+    }
+
+    /// The buffer position under a screen cell: the wrapped row it falls on,
+    /// mapped back to its line and to the column in that line's text. Clicking
+    /// the timestamp lands on column 0, and a click past the end of a row that
+    /// wraps lands on its last character, never on the next row's. Cells below
+    /// the last line map to lines past the end of the buffer.
+    fn locate(&self, buffer: &Buffer, point: &ScreenPosition) -> BufferPosition {
+        let mut remaining = (point.y as usize).saturating_sub(Self::CONTENT_OFFSET_Y);
+        let x = (point.x as usize).saturating_sub(Self::CONTENT_OFFSET_X);
+        let mut skip = self.row;
+
+        for line in buffer.get_range(self.position.line, buffer.len()) {
+            let rows = self.layout(line);
+            let shown = rows.len().saturating_sub(skip);
+
+            if remaining < shown {
+                let index = skip + remaining;
+                let (start, end) = rows[index];
+                let column = start + x;
+                let is_last = index + 1 == rows.len();
+
+                return BufferPosition {
+                    line: line.line,
+                    column: if is_last { column } else { column.min(end) },
+                };
+            }
+
+            remaining -= shown;
+            skip = 0;
+        }
+
+        BufferPosition {
+            line: buffer.len() + remaining,
+            column: x,
         }
     }
 
@@ -100,9 +314,9 @@ impl Screen {
         self.selection.as_ref()
     }
 
-    pub fn change_mode_to_normal(&mut self, max_main_axis: usize) {
+    pub fn change_mode_to_normal(&mut self, buffer: &Buffer) {
         self.mode = ScreenMode::Normal;
-        self.clamp_position(max_main_axis);
+        self.clamp_position(buffer);
     }
 
     pub fn change_mode_to_search(
@@ -139,39 +353,39 @@ impl Screen {
         self.size
     }
 
-    pub fn set_size(&mut self, size: Rect, buffer_len: usize) {
+    pub fn set_size(&mut self, size: Rect, buffer: &Buffer) {
         self.size = size;
-        /* A resize that grows the viewport shrinks the max scroll offset. Re-clamp
-         * position.line so it never sits past the new range; otherwise a stale
-         * offset would desync selection mapping and small-step scroll inputs (and
-         * the render path / scrollbar, which derive from it) until the next event
-         * happens to re-clamp it. clamp_position also re-enables auto-scroll when
-         * the clamp lands on the bottom, matching the rest of the scroll logic. */
-        let visible_height = size.height.saturating_sub(2) as usize;
-        let max_main_axis = buffer_len.saturating_sub(visible_height);
-        self.clamp_position(max_main_axis);
+        /* A resize changes how many rows fit and how lines wrap, which moves the
+         * bottom of the history. Re-clamp the viewport so it never sits past the
+         * new range; otherwise a stale offset would desync selection mapping and
+         * scroll inputs (and the render path / scrollbar, which derive from it)
+         * until the next event happens to re-clamp it. clamp_position also
+         * re-enables auto-scroll when the clamp lands on the bottom, matching the
+         * rest of the scroll logic. A viewport that follows the bottom has to
+         * follow it through the resize too: a narrower pane wraps the last lines
+         * over more rows, which moves the bottom further down. */
+        if self.auto_scroll {
+            let max = self.max_scroll(buffer);
+            self.set_top(max);
+        } else {
+            self.clamp_position(buffer);
+        }
     }
 
-    pub fn set_selection(&mut self, start_point: ScreenPosition) {
-        let line =
-            (start_point.y as usize + self.position.line).saturating_sub(Self::CONTENT_OFFSET_Y);
-        let column =
-            (start_point.x as usize + self.position.column).saturating_sub(Self::CONTENT_OFFSET_X);
+    pub fn set_log_level(&mut self, level: LogLevel) {
+        self.log_level = level;
+    }
 
-        let start_point = BufferPosition { line, column };
+    pub fn set_selection(&mut self, buffer: &Buffer, start_point: ScreenPosition) {
+        let start_point = self.locate(buffer, &start_point);
 
         self.selection = Some(Selection::new(start_point, start_point));
     }
 
-    pub fn set_selection_end(&mut self, end_point: ScreenPosition) {
+    pub fn set_selection_end(&mut self, buffer: &Buffer, end_point: ScreenPosition) {
+        let end_point = self.locate(buffer, &end_point);
+
         if let Some(selection) = &mut self.selection {
-            let line =
-                (end_point.y as usize + self.position.line).saturating_sub(Self::CONTENT_OFFSET_Y);
-            let column = (end_point.x as usize + self.position.column)
-                .saturating_sub(Self::CONTENT_OFFSET_X);
-
-            let end_point = BufferPosition { line, column };
-
             selection.update(end_point);
         }
     }
@@ -205,6 +419,7 @@ impl Screen {
     pub fn rebase_on_rebuilt_buffer(&mut self) {
         self.auto_scroll = true;
         self.position = Default::default();
+        self.row = 0;
         self.selection = None;
         // The buffer is rebuilt or cleared together with the screen, resetting
         // its own counter, so the two stay in step.
@@ -212,23 +427,6 @@ impl Screen {
     }
 
     pub fn disable_auto_scroll(&mut self) {
-        self.auto_scroll = false;
-    }
-
-    pub fn scroll_horizontal(&mut self, horizontal: isize, max_main_axis: usize) {
-        if horizontal < 0 {
-            self.position.column = self
-                .position
-                .column
-                .saturating_sub(horizontal.wrapping_abs() as usize);
-            if self.position.column == 0 && self.position.line == max_main_axis {
-                self.auto_scroll = true;
-                return;
-            }
-        } else {
-            self.position.column = self.position.column.saturating_add(horizontal as usize);
-        }
-
         self.auto_scroll = false;
     }
 
@@ -263,35 +461,53 @@ impl Screen {
         }
 
         if self.auto_scroll {
-            let visible_height = self.size.height.saturating_sub(2) as usize;
-            let max_main_axis = buffer.len().saturating_sub(visible_height);
-            self.position.line = max_main_axis;
+            let max = self.max_scroll(buffer);
+            self.set_top(max);
+        } else if dropped > self.position.line {
+            // The line the viewport starts on is one of the evicted: what is
+            // left of it is gone, so start at the top of the oldest survivor.
+            self.set_top((0, 0));
         } else {
-            self.position.line = self.position.line.saturating_sub(dropped);
+            self.position.line -= dropped;
         }
     }
 
-    pub fn scroll_vertical(&mut self, vertical: isize, max_main_axis: usize) {
+    /// Scrolls by `vertical` wrapped rows (negative is up), not by buffer lines:
+    /// a line that wraps over several rows is crossed one row at a time, which is
+    /// what keeps a line taller than the screen readable to its end.
+    pub fn scroll_vertical(&mut self, vertical: isize, buffer: &Buffer) {
+        let mut top = self.top();
+
         if vertical < 0 {
-            self.position.line = self
-                .position
-                .line
-                .saturating_sub(vertical.wrapping_abs() as usize);
-            if self.position.line < max_main_axis {
+            for _ in 0..vertical.unsigned_abs() {
+                match self.step_up(buffer, top) {
+                    Some(up) => top = up,
+                    None => break,
+                }
+            }
+            self.set_top(top);
+            if top < self.max_scroll(buffer) {
                 self.auto_scroll = false;
             }
         } else {
-            self.position.line = self.position.line.saturating_add(vertical as usize);
-            self.clamp_position(max_main_axis);
+            for _ in 0..vertical.unsigned_abs() {
+                match self.step_down(buffer, top) {
+                    Some(down) => top = down,
+                    None => break,
+                }
+            }
+            self.set_top(top);
+            self.clamp_position(buffer);
         }
     }
 
     pub fn jump_to_start(&mut self) {
-        self.position.line = 0;
+        self.set_top((0, 0));
     }
 
-    pub fn jump_to_end(&mut self, max_main_axis: usize) {
-        self.position.line = max_main_axis;
+    pub fn jump_to_end(&mut self, buffer: &Buffer) {
+        let max = self.max_scroll(buffer);
+        self.set_top(max);
         self.auto_scroll = true;
     }
 
@@ -335,59 +551,87 @@ impl Screen {
             .border_style(border_style)
     }
 
-    pub fn draw(
-        &self,
-        buffer: &Buffer,
-        save_stats: &SaveStats,
-        frame: &mut Frame,
-        system_log_level: LogLevel,
-    ) {
+    pub fn draw(&self, buffer: &Buffer, save_stats: &SaveStats, frame: &mut Frame) {
         let block = self.build_block(buffer, save_stats);
 
-        /* position.line is kept within the scroll range by scroll/new-line events
-         * and re-clamped on resize in set_size, so it is always a valid top line. */
-        let start = self.position.line;
-        let visible_height = self.size.height.saturating_sub(2) as usize;
-        let end = start + visible_height;
-        let max_width = self.size.width as usize;
+        /* The viewport is kept within the scroll range by scroll/new-line events
+         * and re-clamped on resize in set_size, so it is always a valid top. */
+        let visible_height = self.visible_height();
+        let width = self.content_width();
+        let mut rows = Vec::<Line>::new();
+        let mut skip = self.row;
 
-        let decoded_lines = buffer
-            .get_range(start, end)
-            .map(|buffer_line| {
-                let decoder = if buffer_line.level.is_some() {
-                    ScreenDecoder::utf8(self.decoder.hex_format())
+        for buffer_line in buffer.get_range(self.position.line, buffer.len()) {
+            if rows.len() >= visible_height {
+                break;
+            }
+            if !self.is_shown(buffer_line) {
+                continue;
+            }
+
+            let mut spans = self.styled_line(buffer_line, self.selection.as_ref()).spans;
+            let content = spans.split_off(2);
+            let timestamp = spans;
+            let len = content
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum();
+
+            for (index, (start, end)) in Self::wrap(len, width).into_iter().enumerate().skip(skip) {
+                /* The timestamp stays on the first row of its line; the rows
+                 * that continue it are indented under the text instead. */
+                let mut row = if index == 0 {
+                    timestamp.clone()
                 } else {
-                    self.decoder
+                    vec![Span::raw(" ".repeat(Self::TIMESTAMP_WIDTH))]
                 };
-                buffer_line.decode(decoder)
-            })
-            .filter(|line| {
-                let Some(level) = line.level else {
-                    return true;
-                };
+                row.extend(Self::slice_spans(&content, start, end));
+                rows.push(Line::from(row));
+            }
+            skip = 0;
+        }
 
-                level as u32 <= system_log_level as u32
-            })
-            .collect::<Vec<_>>();
-
-        let lines = self
-            .mode
-            .to_lines(
-                decoded_lines,
-                self.selection.as_ref(),
-                &self.bookmarks,
-                self.current_bookmark,
-                self.decoder.hex_format(),
-                self.decoder.is_hex(),
-                self.special_characters_visible,
-            )
-            .into_iter()
-            .map(|line| Self::crop(line, self.position.column, max_width))
-            .collect::<Vec<_>>();
-        let paragraph = Paragraph::new(lines).block(block);
+        rows.truncate(visible_height);
+        let paragraph = Paragraph::new(rows).block(block);
         frame.render_widget(paragraph, self.size);
 
-        self.draw_scrollbar(buffer, save_stats, frame, start, visible_height);
+        self.draw_scrollbar(buffer, save_stats, frame, visible_height);
+    }
+
+    /// The part of `spans` between the characters `start` and `end`, keeping
+    /// each span's style.
+    fn slice_spans(spans: &[Span<'static>], start: usize, end: usize) -> Vec<Span<'static>> {
+        let mut result = vec![];
+        let mut index = 0;
+
+        for span in spans {
+            let width = span.content.chars().count();
+            let (span_start, span_end) = (index, index + width);
+            index = span_end;
+
+            if span_end <= start {
+                continue;
+            }
+            if span_start >= end {
+                break;
+            }
+
+            let from = start.saturating_sub(span_start);
+            let to = (end - span_start).min(width);
+            if from == 0 && to == width {
+                result.push(span.clone());
+            } else {
+                let content = span
+                    .content
+                    .chars()
+                    .skip(from)
+                    .take(to - from)
+                    .collect::<String>();
+                result.push(Span::styled(content, span.style));
+            }
+        }
+
+        result
     }
 
     /// Draws a vertical scrollbar over the right border, indicating the current
@@ -398,13 +642,15 @@ impl Screen {
         buffer: &Buffer,
         save_stats: &SaveStats,
         frame: &mut Frame,
-        top: usize,
         visible_height: usize,
     ) {
-        let total = buffer.len();
-        if visible_height == 0 || total <= visible_height {
+        /* The thumb moves by buffer line, which is what the scroll range is
+         * counted in; scrolling inside one tall line does not move it. */
+        let max_offset = self.max_scroll(buffer).0;
+        if visible_height == 0 || max_offset == 0 {
             return;
         }
+        let top = self.position.line;
 
         /* ScrollbarState's content_length is the number of distinct scroll
          * positions, not the line count: the thumb only reaches the bottom when
@@ -414,7 +660,6 @@ impl Screen {
          * down the track. viewport_content_length keeps the thumb sized to the
          * visible fraction. `top` is the clamped top line shared with the rendered
          * content, so the thumb stays consistent with what is on screen. */
-        let max_offset = total - visible_height;
         let mut state = ScrollbarState::new(max_offset + 1)
             .position(top)
             .viewport_content_length(visible_height);
@@ -432,42 +677,6 @@ impl Screen {
         });
 
         frame.render_stateful_widget(scrollbar, area, &mut state);
-    }
-
-    fn crop(line: Line, start_x: usize, max_width: usize) -> Line {
-        let mut index = 0;
-        let mut line_iter = line.iter();
-        let timestamp = line_iter.next().cloned().unwrap_or(Span::raw(""));
-        let mut line_final: Vec<Span<'_>> = vec![timestamp.clone()];
-        /* timestamp + 2 space + border space */
-        let max_width = max_width.saturating_sub(timestamp.content.chars().count() + 4);
-
-        line_final.push(line_iter.next().cloned().unwrap());
-
-        for span in line_iter {
-            let span_width = span.content.chars().count();
-
-            if index + span_width > start_x {
-                let crop_start = start_x.saturating_sub(index);
-                let crop_end = (crop_start + max_width).min(span_width);
-
-                let cropped_content = span
-                    .content
-                    .chars()
-                    .skip(crop_start)
-                    .take(crop_end.saturating_sub(crop_start))
-                    .collect::<String>();
-                line_final.push(Span::styled(cropped_content, span.style));
-            }
-
-            index += span_width;
-
-            if index >= start_x + max_width {
-                break;
-            }
-        }
-
-        Line::from(line_final)
     }
 
     pub fn mode_mut(&mut self) -> &mut ScreenMode {
@@ -490,26 +699,37 @@ impl Screen {
         self.size.height.saturating_sub(2) / 2
     }
 
+    /// Scrolls so the row holding `column` of `line` sits in the middle of the
+    /// pane. Going by the row, not just the line, is what brings a hit on the
+    /// far end of a long wrapped line into view.
     fn jump_to_centered_position(
         &mut self,
+        buffer: &Buffer,
         BufferPosition { line, column }: BufferPosition,
-        max_main_axis: usize,
     ) {
-        self.position.line = line;
-        self.position.line = self
-            .position
-            .line
-            .saturating_sub(self.screen_center_y() as usize);
-        self.position.column = column;
-        self.position.column = self
-            .position
-            .column
-            .saturating_sub(self.size.width as usize / 2);
+        let row = buffer
+            .get_range(line, line + 1)
+            .next()
+            .and_then(|buffer_line| {
+                self.layout(buffer_line)
+                    .iter()
+                    .rposition(|(start, _)| *start <= column)
+            })
+            .unwrap_or(0);
 
-        self.clamp_position(max_main_axis);
+        let mut top = (line, row);
+        for _ in 0..self.screen_center_y() {
+            match self.step_up(buffer, top) {
+                Some(up) => top = up,
+                None => break,
+            }
+        }
+        self.set_top(top);
+
+        self.clamp_position(buffer);
     }
 
-    pub fn jump_to_current_search(&mut self, max_main_axis: usize) {
+    pub fn jump_to_current_search(&mut self, buffer: &Buffer) {
         let ScreenMode::Search {
             entries, current, ..
         } = &self.mode
@@ -521,11 +741,12 @@ impl Screen {
             return;
         };
 
-        self.jump_to_centered_position(hit.position, max_main_axis);
+        let position = hit.position;
+        self.jump_to_centered_position(buffer, position);
         self.auto_scroll = false;
     }
 
-    pub fn jump_to_next_search(&mut self, max_main_axis: usize) {
+    pub fn jump_to_next_search(&mut self, buffer: &Buffer) {
         let pos = {
             let ScreenMode::Search {
                 current, entries, ..
@@ -542,10 +763,10 @@ impl Screen {
             entries[*current].position
         };
 
-        self.jump_to_centered_position(pos, max_main_axis);
+        self.jump_to_centered_position(buffer, pos);
     }
 
-    pub fn jump_to_previous_search(&mut self, max_main_axis: usize) {
+    pub fn jump_to_previous_search(&mut self, buffer: &Buffer) {
         let pos = {
             let ScreenMode::Search {
                 current, entries, ..
@@ -567,7 +788,7 @@ impl Screen {
             entries[*current].position
         };
 
-        self.jump_to_centered_position(pos, max_main_axis);
+        self.jump_to_centered_position(buffer, pos);
     }
 
     /// Toggle the bookmark on the line under `point` (a right-click). A click on
@@ -577,12 +798,11 @@ impl Screen {
     pub fn toggle_bookmark(&mut self, buffer: &Buffer, point: ScreenPosition) {
         // Content starts one row below the top border; clicks on it (or above)
         // do not map to a line.
-        let row = point.y as usize;
-        if row < Self::CONTENT_OFFSET_Y {
+        if (point.y as usize) < Self::CONTENT_OFFSET_Y {
             return;
         }
 
-        let line = (row + self.position.line) - Self::CONTENT_OFFSET_Y;
+        let line = self.locate(buffer, &point).line;
         let Some(buffer_line) = buffer.get_range(line, line + 1).next() else {
             return;
         };
@@ -609,7 +829,7 @@ impl Screen {
             .collect()
     }
 
-    pub fn jump_to_next_bookmark(&mut self, buffer: &Buffer, max_main_axis: usize) {
+    pub fn jump_to_next_bookmark(&mut self, buffer: &Buffer) {
         let positions = self.bookmark_positions(buffer);
         let anchor = self.position.line + self.screen_center_y() as usize;
         let Some(index) =
@@ -617,10 +837,10 @@ impl Screen {
         else {
             return;
         };
-        self.focus_bookmark(positions[index], max_main_axis);
+        self.focus_bookmark(buffer, positions[index]);
     }
 
-    pub fn jump_to_previous_bookmark(&mut self, buffer: &Buffer, max_main_axis: usize) {
+    pub fn jump_to_previous_bookmark(&mut self, buffer: &Buffer) {
         let positions = self.bookmark_positions(buffer);
         let anchor = self.position.line + self.screen_center_y() as usize;
         let Some(index) =
@@ -628,7 +848,7 @@ impl Screen {
         else {
             return;
         };
-        self.focus_bookmark(positions[index], max_main_axis);
+        self.focus_bookmark(buffer, positions[index]);
     }
 
     /// Which bookmark to jump to next. When `current` is still in view, step one
@@ -670,9 +890,9 @@ impl Screen {
         })
     }
 
-    fn focus_bookmark(&mut self, (line, id): (usize, u64), max_main_axis: usize) {
+    fn focus_bookmark(&mut self, buffer: &Buffer, (line, id): (usize, u64)) {
         self.current_bookmark = Some(id);
-        self.jump_to_centered_position(BufferPosition { line, column: 0 }, max_main_axis);
+        self.jump_to_centered_position(buffer, BufferPosition { line, column: 0 });
         // Parking on a bookmark should hold that view; keep new lines from
         // yanking it back to the bottom even when the bookmark is the last line.
         self.auto_scroll = false;
@@ -1197,7 +1417,13 @@ impl ScreenMode {
         let disable_style = Style::default().bg(Color::Reset).fg(theme().hint);
         // `ScreenDecoder::plain_text` of the line, from its already-decoded
         // message.
+        let is_log = line.level.is_some();
         let message = hex_format.apply(&ANSI::remove_encoding(line.message));
+        let message = if is_log {
+            trim_log_break(&message).to_string()
+        } else {
+            message
+        };
 
         if matcher.is_empty() {
             return Self::highlight_special_characters(
@@ -1305,7 +1531,7 @@ impl ScreenMode {
         let fg = Palette::fg(bg);
         let style = Style::default().bg(bg).fg(fg);
 
-        Span::styled(line.message, style)
+        Span::styled(trim_log_break(&line.message).to_string(), style)
     }
 
     fn timestamp_line(
@@ -1390,6 +1616,15 @@ impl ScreenMode {
 
         result
     }
+}
+
+/// A log message with a line break in it reaches the buffer as one line per
+/// piece, each but the last ending in `\r\n` (see `GraphicsTask`). The pieces
+/// already sit on rows of their own, so that ending is hidden when drawing
+/// instead of showing up as a literal `\r\n` at the end of the row. It is still
+/// in the line, so saving and copying keep the break.
+pub fn trim_log_break(message: &str) -> &str {
+    message.strip_suffix("\\r\\n").unwrap_or(message)
 }
 
 #[derive(Clone, Copy, Default)]
