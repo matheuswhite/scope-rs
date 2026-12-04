@@ -1727,12 +1727,24 @@ impl InputsTask {
                             .send(GraphicsCommand::ScrollRight);
                     }
                     event::MouseEventKind::ScrollDown => {
+                        let point = ScreenPosition {
+                            x: mouse_evt.column,
+                            y: mouse_evt.row,
+                        };
+
                         let _ = private
                             .graphics_cmd_sender
-                            .send(GraphicsCommand::ScrollDown);
+                            .send(GraphicsCommand::ScrollDown(point));
                     }
                     event::MouseEventKind::ScrollUp => {
-                        let _ = private.graphics_cmd_sender.send(GraphicsCommand::ScrollUp);
+                        let point = ScreenPosition {
+                            x: mouse_evt.column,
+                            y: mouse_evt.row,
+                        };
+
+                        let _ = private
+                            .graphics_cmd_sender
+                            .send(GraphicsCommand::ScrollUp(point));
                     }
                     event::MouseEventKind::Down(MouseButton::Left) => {
                         let point = ScreenPosition {

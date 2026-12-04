@@ -9,7 +9,12 @@ use super::{
     suite,
 };
 use crate::{
-    error, info,
+    error,
+    graphics::{
+        graphics_task::GraphicsCommand,
+        test_panel::{TestEvent, TestOutcome},
+    },
+    info,
     infra::{
         logger::{LogLevel, Logger},
         messages::TimedBytes,
@@ -152,6 +157,7 @@ pub struct PluginEngineConnections {
     latency: u64,
     interface_type: InterfaceType,
     interface_cmd_sender: Sender<InterfaceCommand>,
+    graphics_cmd_sender: Sender<GraphicsCommand>,
     plugins_dir: PathBuf,
     interrupt: Arc<PluginInterrupt>,
 }
@@ -253,7 +259,7 @@ impl PluginEngine {
                             ) {
                                 Ok(next) => {
                                     let calls = plugin.disown_calls();
-                                    suites.abandon(&calls, &private.interrupt);
+                                    suites.abandon(&calls, &private);
                                     stop_calls(
                                         &calls,
                                         &mut waits,
@@ -453,7 +459,7 @@ impl PluginEngine {
                         };
 
                         let calls = plugin.disown_calls();
-                        suites.abandon(&calls, &private.interrupt);
+                        suites.abandon(&calls, &private);
                         stop_calls(
                             &calls,
                             &mut waits,
@@ -841,7 +847,7 @@ impl PluginEngine {
                 if finished {
                     engine_gate.finished(method_id);
                     if suites.is_running_call(&plugin_name, method_id) {
-                        suites.end(&private.interrupt);
+                        suites.end(&private);
                         if let Some(plugin) = plugin_list.get(&plugin_name) {
                             plugin.set_test_timeout(None);
                         }
@@ -1077,14 +1083,19 @@ impl PluginEngine {
                         }
                         Some(PluginResponse::TestBegin)
                     }
-                    PluginExternalRequest::TestResult { outcome } => {
+                    PluginExternalRequest::TestResult { index, outcome } => {
                         plugin.set_test_timeout(None);
                         if suites.is_running_call(&plugin_name, method_id) {
-                            match outcome.as_str() {
-                                "pass" => suites.passed += 1,
-                                "fail" => suites.failed += 1,
-                                _ => suites.skipped += 1,
+                            match outcome {
+                                TestOutcome::Pass => suites.passed += 1,
+                                TestOutcome::Fail => suites.failed += 1,
+                                TestOutcome::Skip | TestOutcome::Pending => suites.skipped += 1,
                             }
+                            private.report_suite(TestEvent::Result {
+                                suite: method_id,
+                                index,
+                                outcome,
+                            });
                         }
                         let stopping =
                             suites.stopping && suites.is_running_call(&plugin_name, method_id);
@@ -1138,7 +1149,7 @@ impl PluginEngine {
                     messages::PluginExternalRequest::Finish { fn_name } => {
                         if fn_name.as_str() == "on_unload" {
                             let calls = plugin.disown_calls();
-                            suites.abandon(&calls, &private.interrupt);
+                            suites.abandon(&calls, &private);
                             stop_calls(
                                 &calls,
                                 &mut waits,
@@ -1435,8 +1446,14 @@ impl PluginEngine {
             );
         }
 
+        let total = selection.tests.len();
         match plugin.spawn_test_suite(gate, selection.tests) {
             Some(method_id) => {
+                private.report_suite(TestEvent::Started {
+                    suite: method_id,
+                    plugin: selection.plugin.to_string(),
+                    total,
+                });
                 suites.running = Some((selection.plugin, method_id));
                 suites.report = report;
                 suites.passed = 0;
@@ -1488,10 +1505,12 @@ impl Suites {
     }
 
     /// The running suite is over: tell whoever waits for it how it went.
-    fn end(&mut self, interrupt: &PluginInterrupt) {
+    fn end(&mut self, private: &PluginEngineConnections) {
         // A `!test stop` that came too late to stop it must not stop the next.
-        interrupt.stop_suite.store(false, Ordering::Relaxed);
-        self.running = None;
+        private.interrupt.stop_suite.store(false, Ordering::Relaxed);
+        if let Some((_, suite)) = self.running.take() {
+            private.report_suite(TestEvent::Finished { suite });
+        }
         send_report(
             self.report.take(),
             SuiteReport::Finished {
@@ -1506,14 +1525,14 @@ impl Suites {
 
     /// Ends the running suite when it is one of `calls`, those of a plugin
     /// instance being unloaded, without waiting for its `Finish`.
-    fn abandon(&mut self, calls: &HashSet<u64>, interrupt: &PluginInterrupt) {
+    fn abandon(&mut self, calls: &HashSet<u64>, private: &PluginEngineConnections) {
         if self
             .running
             .as_ref()
             .is_some_and(|(_, id)| calls.contains(id))
         {
             self.stopping = true;
-            self.end(interrupt);
+            self.end(private);
         }
     }
 }
@@ -1736,6 +1755,7 @@ impl PluginEngineConnections {
         latency: u64,
         interface_type: InterfaceType,
         interface_cmd_sender: Sender<InterfaceCommand>,
+        graphics_cmd_sender: Sender<GraphicsCommand>,
         plugins_dir: PathBuf,
         interrupt: Arc<PluginInterrupt>,
     ) -> Self {
@@ -1748,9 +1768,17 @@ impl PluginEngineConnections {
             latency,
             interface_type,
             interface_cmd_sender,
+            graphics_cmd_sender,
             plugins_dir,
             interrupt,
         }
+    }
+
+    /// Shows a suite's progress in the TUI's test panel.
+    fn report_suite(&self, event: TestEvent) {
+        let _ = self
+            .graphics_cmd_sender
+            .send(GraphicsCommand::TestSuite(event));
     }
 }
 
@@ -1759,6 +1787,10 @@ mod tests {
     use super::{
         PluginEngine, PluginEngineCommand, PluginEngineConnections, PluginInterrupt, STDLIB,
         stage_plugin,
+    };
+    use crate::graphics::{
+        graphics_task::GraphicsCommand,
+        test_panel::{TestEvent, TestOutcome},
     };
     use crate::infra::{
         logger::{LogMessage, Logger},
@@ -1943,6 +1975,7 @@ return M
         wire: Consumer<Arc<TimedBytes>>,
         device: Producer<Arc<TimedBytes>>,
         logs: mpsc::Receiver<LogMessage>,
+        graphics: mpsc::Receiver<GraphicsCommand>,
         seen: Vec<String>,
         sent: Vec<Vec<u8>>,
         interrupt: Arc<PluginInterrupt>,
@@ -1966,6 +1999,7 @@ return M
             let (logger, logs) = Logger::new("test".to_string());
             let interrupt = Arc::new(PluginInterrupt::default());
             let (interface_sender, _) = mpsc::channel();
+            let (graphics_sender, graphics) = mpsc::channel();
             let (sender, receiver) = mpsc::channel();
             let engine = PluginEngine::spawn_plugin_engine(
                 PluginEngineConnections::new(
@@ -1981,6 +2015,7 @@ return M
                     100,
                     InterfaceType::Serial,
                     interface_sender,
+                    graphics_sender,
                     tmp.path().join("plugins"),
                     interrupt.clone(),
                 ),
@@ -1995,9 +2030,31 @@ return M
                 wire,
                 device,
                 logs,
+                graphics,
                 seen: vec![],
                 sent: vec![],
                 interrupt,
+            }
+        }
+
+        /// The test panel's events, up to the end of the next suite.
+        fn suite_events(&self) -> Vec<TestEvent> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut events = vec![];
+
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.graphics.recv_timeout(left) {
+                    Ok(GraphicsCommand::TestSuite(event)) => {
+                        let finished = matches!(event, TestEvent::Finished { .. });
+                        events.push(event);
+                        if finished {
+                            return events;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => panic!("the suite never finished: {events:#?}"),
+                }
             }
         }
 
@@ -2246,6 +2303,101 @@ return M
                 skipped: 0,
                 stopped: true,
             })
+        );
+        assert!(
+            matches!(rig.suite_events().last(), Some(TestEvent::Finished { .. })),
+            "the test panel still shows the suite as running"
+        );
+    }
+
+    const RESULTS_PLUGIN: &str = r#"
+local test = require("scope").test
+
+local M = {}
+
+function M.test_pass() end
+
+function M.test_fail()
+    test.assert(false)
+end
+
+function M.test_skip()
+    test.skip()
+end
+
+return M
+"#;
+
+    #[test]
+    fn a_suite_reports_each_result_to_the_test_panel() {
+        let mut rig = Rig::new("panel");
+        rig.load("demo", RESULTS_PLUGIN);
+
+        rig.test(&["demo"]);
+        let events = rig.suite_events();
+
+        let Some(TestEvent::Started { suite, .. }) = events.first().cloned() else {
+            panic!("{events:#?}");
+        };
+        assert_eq!(
+            events,
+            [
+                TestEvent::Started {
+                    suite,
+                    plugin: "demo".to_string(),
+                    total: 3,
+                },
+                TestEvent::Result {
+                    suite,
+                    index: 0,
+                    outcome: TestOutcome::Pass,
+                },
+                TestEvent::Result {
+                    suite,
+                    index: 1,
+                    outcome: TestOutcome::Fail,
+                },
+                TestEvent::Result {
+                    suite,
+                    index: 2,
+                    outcome: TestOutcome::Skip,
+                },
+                TestEvent::Finished { suite },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_queued_suite_opens_its_panel_when_its_turn_comes() {
+        let mut rig = Rig::new("panel-queue");
+        rig.load(
+            "first",
+            "local M = {}\nfunction M.test_slow() require('scope').sys.sleep_ms(200) end\nreturn M",
+        );
+        rig.load(
+            "second",
+            "local M = {}\nfunction M.test_quick() end\nreturn M",
+        );
+
+        rig.test(&["first"]);
+        rig.test(&["second"]);
+        let plugins = [rig.suite_events(), rig.suite_events()].map(|events| {
+            events
+                .iter()
+                .map(|event| match event {
+                    TestEvent::Started { plugin, .. } => format!("started {plugin}"),
+                    TestEvent::Result { index, outcome, .. } => format!("{index} {outcome:?}"),
+                    TestEvent::Finished { .. } => "finished".to_string(),
+                })
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(
+            plugins,
+            [
+                ["started first", "0 Pass", "finished"],
+                ["started second", "0 Pass", "finished"],
+            ]
         );
     }
 

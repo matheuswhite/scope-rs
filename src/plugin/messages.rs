@@ -4,7 +4,7 @@ use mlua::{Table, Value};
 use std::time::Duration;
 
 use super::line_waiter::{WaitResult, WaitSpec};
-use crate::{infra::LogLevel, interfaces::InterfaceType};
+use crate::{graphics::test_panel::TestOutcome, infra::LogLevel, interfaces::InterfaceType};
 
 #[derive(Clone)]
 pub struct PluginMethodMessage<T: Clone> {
@@ -54,9 +54,10 @@ pub enum PluginExternalRequest {
     TestBegin {
         timeout_ms: Option<u64>,
     },
-    /// A suite's test ended with `outcome` ("pass", "fail" or "skip").
+    /// A suite's test ended; `index` counts from 0.
     TestResult {
-        outcome: String,
+        index: usize,
+        outcome: TestOutcome,
     },
     Log {
         level: LogLevel,
@@ -360,11 +361,19 @@ impl PluginRequest {
                 PluginRequest::External(PluginExternalRequest::TestBegin { timeout_ms })
             }
             ":test.result" => {
-                let outcome: String = value
+                let index: usize = value
+                    .get(2)
+                    .map_err(|_| "Cannot get the test index as a whole number".to_string())?;
+                let index = index
+                    .checked_sub(1)
+                    .ok_or_else(|| "Test indexes start at 1".to_string())?;
+                let result: String = value
                     .get(3)
                     .map_err(|_| "Cannot get the test result as a string".to_string())?;
+                let outcome = TestOutcome::from_result(&result)
+                    .ok_or_else(|| format!("Invalid test result \"{result}\""))?;
 
-                PluginRequest::External(PluginExternalRequest::TestResult { outcome })
+                PluginRequest::External(PluginExternalRequest::TestResult { index, outcome })
             }
             ":sys.sleep" => {
                 let time: u64 = value

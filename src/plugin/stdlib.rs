@@ -103,7 +103,7 @@ mod tests {
                 elseif id == ":test.begin" and not responses[id] then
                     rsp = {}
                 elseif id == ":test.result" and not responses[id] then
-                    table.insert(reports, req[3])
+                    table.insert(reports, req[2] .. " " .. req[3])
                     rsp = { stopping = false }
                 else
                     table.insert(requests, req)
@@ -726,7 +726,43 @@ mod tests {
             }, plugin, { "test_one", "test_two" })
 
             expect_eq(timeouts, { 500, 500 })
-            expect_eq(out.reports, { "pass", "skip" })
+            expect_eq(out.reports, { "1 pass", "2 skip" })
+        "#);
+    }
+
+    #[test]
+    fn the_suite_reports_each_result_in_order() {
+        run(r#"
+            local plugin = load_plugin([[
+                local test = require("scope").test
+                local M = {}
+                function M.test_one() end
+                function M.test_two() test.assert(false) end
+                function M.test_three() test.skip() end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {}, plugin, { "test_one", "test_two", "test_three" })
+
+            expect_eq(out.reports, { "1 pass", "2 fail", "3 skip" })
+        "#);
+    }
+
+    #[test]
+    fn a_failed_setup_suite_reports_every_test_with_its_result() {
+        run(r#"
+            local plugin = load_plugin([[
+                local test = require("scope").test
+                local M = {}
+                function M.setup_suite() test.assert(false, "no modem") end
+                function M.test_one() end
+                function M.test_two() end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {}, plugin, { "test_one", "test_two" })
+
+            expect_eq(out.reports, { "1 fail", "2 fail" })
         "#);
     }
 

@@ -4,6 +4,7 @@ use crate::graphics::message_filter::MessageFilter;
 use crate::graphics::palette::Palette;
 use crate::graphics::screen::{HexFormat, Screen, ScreenDecoder, ScreenPosition, SearchHit};
 use crate::graphics::special_char::{SpecialCharItem, ToSpecialChar};
+use crate::graphics::test_panel::{TestEvent, TestPanels};
 use crate::graphics::theme::{self, theme};
 use crate::inputs::inputs_task::InputMode;
 use crate::interfaces::InterfaceShared;
@@ -87,6 +88,7 @@ pub struct GraphicsConnections {
     message_filter: MessageFilter,
     screen: Screen,
     clipboard: Option<Clipboard>,
+    test_panels: TestPanels,
 }
 
 pub enum GraphicsCommand {
@@ -94,11 +96,15 @@ pub enum GraphicsCommand {
     SaveData,
     RecordData,
     Rename(String),
-    SetFilter { pattern: String, exclude: bool },
+    SetFilter {
+        pattern: String,
+        exclude: bool,
+    },
     ScrollLeft,
     ScrollRight,
-    ScrollUp,
-    ScrollDown,
+    /// The mouse wheel, at the pointer's position.
+    ScrollUp(ScreenPosition),
+    ScrollDown(ScreenPosition),
     JumpToStart,
     JumpToEnd,
     PageUp,
@@ -119,6 +125,7 @@ pub enum GraphicsCommand {
     PrevBookmark,
     ToggleSpecialCharacters,
     ToggleDisplayMode,
+    TestSuite(TestEvent),
 }
 
 pub struct SaveStats {
@@ -942,7 +949,11 @@ impl GraphicsTask {
                             }
                         }
                     }
+                    GraphicsCommand::TestSuite(event) => {
+                        private.test_panels.update(event);
+                    }
                     GraphicsCommand::Clear => {
+                        private.test_panels.clear_finished();
                         private.screen.clear();
                         private.buffer.clear();
                         private.full_buffer.clear();
@@ -957,7 +968,11 @@ impl GraphicsTask {
 
                         private.screen.scroll_horizontal(3, max_main_axis as usize);
                     }
-                    GraphicsCommand::ScrollUp => {
+                    GraphicsCommand::ScrollUp(position) => {
+                        if private.test_panels.scroll(position, -1) {
+                            continue;
+                        }
+
                         let max_main_axis = Self::max_main_axis(&private);
                         if max_main_axis > 0 {
                             private.screen.disable_auto_scroll();
@@ -965,7 +980,11 @@ impl GraphicsTask {
 
                         private.screen.scroll_vertical(-3, max_main_axis as usize);
                     }
-                    GraphicsCommand::ScrollDown => {
+                    GraphicsCommand::ScrollDown(position) => {
+                        if private.test_panels.scroll(position, 1) {
+                            continue;
+                        }
+
                         let max_main_axis = Self::max_main_axis(&private);
 
                         private.screen.scroll_vertical(3, max_main_axis as usize);
@@ -1169,6 +1188,7 @@ impl GraphicsTask {
                             f,
                             private.system_log_level,
                         );
+                        private.test_panels.draw(f, private.screen.size());
                         Self::draw_command_bar(
                             &private.inputs_shared,
                             &private.interface_shared,
@@ -1349,6 +1369,7 @@ impl GraphicsConnections {
             system_log_level: LogLevel::Debug,
             latency: config.latency,
             clipboard: Clipboard::new().ok(),
+            test_panels: TestPanels::default(),
         }
     }
 }

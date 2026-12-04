@@ -271,6 +271,7 @@ fn app_serial(
         latency,
         InterfaceType::Serial,
         serial_if_cmd_sender,
+        graphics_cmd_sender.clone(),
         plugin::engine::plugins_dir(),
         plugin_interrupt,
     );
@@ -504,6 +505,7 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<i32, String> {
         latency,
         InterfaceType::Rtt,
         rtt_if_cmd_sender,
+        graphics_cmd_sender.clone(),
         plugin::engine::plugins_dir(),
         plugin_interrupt,
     );
