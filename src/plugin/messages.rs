@@ -31,6 +31,9 @@ pub enum PluginExternalRequest {
     SerialRecv {
         timeout: Option<Instant>,
     },
+    SimSend {
+        message: Vec<u8>,
+    },
     RttInfo,
     RttSend {
         message: Vec<u8>,
@@ -103,6 +106,7 @@ pub enum PluginResponse {
         err: String,
         message: Vec<u8>,
     },
+    SimSend,
     RttInfo {
         target: String,
         channel: usize,
@@ -295,6 +299,11 @@ impl PluginRequest {
                 let message = Self::bytes(value.get(2), ":serial.send message")?;
 
                 PluginRequest::External(PluginExternalRequest::SerialSend { message })
+            }
+            ":sim.send" => {
+                let message = Self::bytes(value.get(2), ":sim.send message")?;
+
+                PluginRequest::External(PluginExternalRequest::SimSend { message })
             }
             ":serial.recv" => {
                 let opts: Table = value

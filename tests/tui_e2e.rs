@@ -1495,30 +1495,34 @@ fn a_message_sent_while_disconnected_is_dropped_with_one_warning() {
 /// job would: no terminal at all, stdin empty and stdout a pipe. Returns the
 /// exit code and stdout.
 fn run_ci_suite(plugin: &str, test: &str) -> (Option<i32>, String) {
+    run_ci(&[("ci", plugin)], test, &[])
+}
+
+/// [`run_ci_suite`] with every plugin of `plugins` (`name`, `lua_source`)
+/// loaded, and `serial_args` after `serial`.
+fn run_ci(plugins: &[(&str, &str)], test: &str, serial_args: &[&str]) -> (Option<i32>, String) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let suite = tmp.path().join("ci.lua");
-    std::fs::write(&suite, plugin).expect("write suite");
     let xdg = tmp.path().join("xdg");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scope"));
-    cmd.args([
-        "--headless",
-        "--plugin",
-        suite.to_str().unwrap(),
-        "--test",
-        test,
-        "serial",
-    ])
-    .current_dir(tmp.path())
-    .env("HOME", tmp.path())
-    .env("XDG_CONFIG_HOME", &xdg)
-    .env("XDG_DATA_HOME", xdg.join("data"))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.arg("--headless");
+    for (name, source) in plugins {
+        let path = tmp.path().join(format!("{name}.lua"));
+        std::fs::write(&path, source).expect("write plugin");
+        cmd.arg("--plugin").arg(path);
+    }
+    cmd.args(["--test", test, "serial"])
+        .args(serial_args)
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("XDG_DATA_HOME", xdg.join("data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // A new session has no controlling terminal, so scope cannot fall back
     // to /dev/tty for its keyboard, as on a CI runner.
     unsafe {
@@ -1573,6 +1577,52 @@ fn a_test_run_from_the_command_line_exits_with_the_suite_result() {
         stdout.contains("Test suite: 1 passed, 1 failed, 0 skipped"),
         "{stdout}"
     );
+}
+
+#[test]
+fn the_example_suite_passes_against_the_simulated_modem() {
+    let (code, stdout) = run_ci(
+        &[
+            ("modem_sim", include_str!("../plugins/modem_sim.lua")),
+            ("auto_test", include_str!("../plugins/auto_test.lua")),
+        ],
+        "auto_test",
+        &["sim", "115200"],
+    );
+
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("Connected at \"sim\" with 115200bps"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Test suite: 5 passed, 0 failed, 0 skipped"),
+        "{stdout}"
+    );
+}
+
+const SIM_ECHO: &str = r#"
+local scope = require("scope")
+local M = { config = { recv_as_string = true } }
+function M.on_sim_recv(data)
+    scope.sim.send("device got " .. data:gsub("[\r\n]", "") .. "\r\n")
+end
+return M
+"#;
+
+#[test]
+fn a_line_typed_on_the_sim_port_reaches_the_simulated_device() {
+    let mut tui = Tui::start_with(StartOpts {
+        port: Some("sim"),
+        installed_plugins: &[("sim_echo", SIM_ECHO)],
+        ..Default::default()
+    });
+    tui.wait_until_settled();
+    tui.wait_for("Plugin \"sim_echo\" loaded", READY);
+
+    tui.send_line("ping");
+
+    tui.wait_for("device got ping", SETTLE);
 }
 
 #[test]
