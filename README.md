@@ -287,7 +287,7 @@ scope rtt MIMXRT1020 0 --addr 0x20200410               # or give the address you
 
 #### Auto Reconnect
 
-`Scope` has an auto-reconnect feature: when the serial port isn't available, it keeps trying to reconnect until the port comes back.
+`Scope` has an auto-reconnect feature: when the serial port isn't available, it keeps trying to reconnect until the port comes back. What you send meanwhile is dropped, not queued (`Scope` warns once): nothing typed while disconnected goes out when the port comes back.
 
 ![Reconnect gif](videos/005_reconnect/video.gif)
 
@@ -350,10 +350,12 @@ Anything typed on the command bar that starts with `!` is a command. A line with
 | `!plugin reload <file>` | Reload a plugin from a file. |
 | `!plugin install <file>` | Load a plugin **and** install it, so every subsequent `Scope` session auto-loads it. |
 | `!plugin uninstall <name>` | Uninstall a plugin: remove it from the auto-load set and delete its staged copy (a running instance stays loaded for the session — use `!plugin unload` to stop it now). |
-| `!plugin list` | List the installed (auto-loaded) plugins. |
+| `!plugin list` | List the loaded plugins and the installed (auto-loaded) ones. |
 | `!plugin unload <name>` | Unload a plugin by name (for this session; does not uninstall). |
 | `!test <plugin> [test ...]` | Run the plugin's tests (its `test_*` functions), or only the ones named, between its `setup_*`/`teardown_*` hooks. |
 | `!test <test> [test ...]` | Run the named tests in the loaded plugin that defines them (the `test_` prefix is optional). |
+| `!test` | List the loaded plugins that have tests. |
+| `!test stop` | Stop the running test suite, and drop the ones waiting for their turn. |
 | `!<plugin> <command> [args...]` | Call a command exported by a loaded plugin (see [Plugins](#plugins)). |
 
 ## Keyboard & Mouse Shortcuts
@@ -415,6 +417,8 @@ Global options (given before the command):
 | `-l, --latency <US>` | `100` | Polling latency in microseconds (clamped to `0..=100000`). |
 | `-n, --name <NAME>` | timestamp | Base name for the session record file. |
 | `--headless` | off | Run without the TUI as a raw terminal↔wire bridge (see [Headless mode](#headless-mode)). |
+| `--plugin <FILE>` | none | Load a Lua plugin at start-up, as `!plugin load` does. Repeat it to load several. |
+| `--test <SUITE>` | none | Run a test suite once connected, as `!test <SUITE>` does (e.g. `--test modem` or `--test "modem cops"`), then quit. The exit code is `0` when no test failed, `1` when one did and `2` when the suite did not run to its end (see [Running a suite from the command line](plugins/README.md#running-a-suite-from-the-command-line)). |
 
 ## Configuration File
 
