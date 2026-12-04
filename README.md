@@ -356,6 +356,9 @@ Anything typed on the command bar that starts with `!` is a command. A line with
 | `!test <test> [test ...]` | Run the named tests in the loaded plugin that defines them (the `test_` prefix is optional). |
 | `!test` | List the loaded plugins that have tests. |
 | `!test stop` | Stop the running test suite, and drop the ones waiting for their turn. |
+| `!help` | List the built-in commands, one line each. |
+| `!help <command>` | The forms of one command. `!<command> -h` / `--help` does the same for any built-in (a bare `help` is not a request: `!filter help` greps for "help"). |
+| `!help <plugin>` | The commands of a loaded plugin (the functions of its table that are neither hooks, `on_*`, nor tests, `test_*`/`setup_*`/`teardown_*`), with the text of its `M.help` table, and the tests `!test` can run. `!<plugin> help` does the same unless the plugin defines a `help` function. |
 | `!<plugin> <command> [args...]` | Call a command exported by a loaded plugin (see [Plugins](#plugins)). |
 
 ## Keyboard & Mouse Shortcuts

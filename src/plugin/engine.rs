@@ -98,6 +98,10 @@ pub enum PluginEngineCommand {
     UnloadPlugin {
         plugin_name: String,
     },
+    /// Log the commands a loaded plugin exports (`!help <plugin>`, issue #276).
+    PluginHelp {
+        plugin_name: String,
+    },
     UserCommand {
         plugin_name: String,
         command: String,
@@ -469,6 +473,18 @@ impl PluginEngine {
                         plugin.spawn_method_call(&mut engine_gate, "on_unload", (), false);
                         plugin.set_unload_mode(PluginUnloadMode::Unload);
                     }
+                    PluginEngineCommand::PluginHelp { plugin_name } => {
+                        let Some(plugin) = plugin_list.get(&plugin_name) else {
+                            error!(
+                                private.logger,
+                                "No command or loaded plugin named \"{}\" (try !help, or !plugin list)",
+                                plugin_name
+                            );
+                            continue 'plugin_engine_loop;
+                        };
+
+                        log_plugin_help(&plugin_name, plugin, &private.logger);
+                    }
                     PluginEngineCommand::UserCommand {
                         plugin_name,
                         command,
@@ -478,6 +494,15 @@ impl PluginEngine {
                             error!(private.logger, "Plugin \"{}\" not loaded", plugin_name);
                             continue 'plugin_engine_loop;
                         };
+
+                        // `!<plugin> help` explains the plugin, unless the
+                        // plugin brings a `help` command of its own.
+                        if matches!(command.as_str(), "help" | "-h" | "--help")
+                            && !plugin.defines("help")
+                        {
+                            log_plugin_help(&plugin_name, plugin, &private.logger);
+                            continue 'plugin_engine_loop;
+                        }
 
                         if !plugin.is_user_command_valid(&command) {
                             error!(
@@ -1539,6 +1564,42 @@ impl Suites {
 
 /// Answers `Unloaded` to every request of `calls` still waiting in the
 /// engine, which stops those calls.
+/// What `!help <plugin>` prints: the commands the plugin exports (with the
+/// text of its `M.help` table, if any) and the tests `!test` can run.
+fn log_plugin_help(name: &str, plugin: &Plugin, logger: &Logger) {
+    let commands = plugin.commands();
+    let tests = plugin.tests();
+    if commands.is_empty() && tests.is_empty() {
+        info!(logger, "Plugin \"{}\" has no commands", name);
+        return;
+    }
+
+    if !commands.is_empty() {
+        let texts = plugin.help_texts();
+        info!(logger, "Commands of plugin \"{}\":", name);
+        for command in commands {
+            match texts.get(&command) {
+                Some(text) => info!(logger, "  !{} {}: {}", name, command, text),
+                None => info!(logger, "  !{} {}", name, command),
+            }
+        }
+    }
+
+    if !tests.is_empty() {
+        let short = tests
+            .iter()
+            .map(|test| test.strip_prefix(suite::TEST_PREFIX).unwrap_or(test))
+            .collect::<Vec<_>>();
+        info!(
+            logger,
+            "Tests of plugin \"{}\": {} (run with !test {} [<test> ...])",
+            name,
+            short.join(", "),
+            name
+        );
+    }
+}
+
 fn stop_calls(
     calls: &HashSet<u64>,
     waits: &mut WaitQueue<u64>,
@@ -2916,6 +2977,104 @@ return M
             rig.seen
                 .iter()
                 .any(|line| line == "[test] Loaded plugins: modem"),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    const WITH_COMMANDS: &str = "local M = {}\n\
+        function M.on_load() end\n\
+        function M.status() end\n\
+        function M.test_one() end\n\
+        function M.reboot() end\n\
+        M.help = { reboot = 'Reboot it' }\n\
+        return M\n";
+
+    #[test]
+    fn help_lists_the_commands_of_a_plugin_but_not_hooks_or_tests() {
+        let mut rig = Rig::new("help-plugin");
+        rig.load("modem", WITH_COMMANDS);
+
+        rig.send(PluginEngineCommand::PluginHelp {
+            plugin_name: "modem".to_string(),
+        });
+        rig.wait_for_log("Tests of plugin");
+
+        let lines = rig.report("[test] ");
+        let lines = lines
+            .iter()
+            .filter(|line| line.contains("modem") && !line.contains("loaded"))
+            .map(|line| line.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "[test] Commands of plugin \"modem\":",
+                "[test]   !modem status",
+                "[test]   !modem reboot: Reboot it",
+                "[test] Tests of plugin \"modem\": one (run with !test modem [<test> ...])",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn help_of_a_plugin_without_commands_says_so() {
+        let mut rig = Rig::new("help-bare");
+        rig.load("modem", "return {}\n");
+
+        rig.send(PluginEngineCommand::PluginHelp {
+            plugin_name: "modem".to_string(),
+        });
+
+        rig.wait_for_log("Plugin \"modem\" has no commands");
+    }
+
+    #[test]
+    fn help_of_an_unknown_name_points_at_the_ways_to_find_one() {
+        let mut rig = Rig::new("help-unknown");
+
+        rig.send(PluginEngineCommand::PluginHelp {
+            plugin_name: "nope".to_string(),
+        });
+
+        rig.wait_for_log("No command or loaded plugin named \"nope\"");
+    }
+
+    #[test]
+    fn a_plugin_help_command_is_explained_when_the_plugin_has_none() {
+        let mut rig = Rig::new("help-fallback");
+        rig.load("modem", WITH_COMMANDS);
+
+        rig.send(PluginEngineCommand::UserCommand {
+            plugin_name: "modem".to_string(),
+            command: "help".to_string(),
+            options: vec![],
+        });
+
+        rig.wait_for_log("!modem status");
+    }
+
+    #[test]
+    fn a_plugin_that_defines_help_keeps_its_own() {
+        let mut rig = Rig::new("help-own");
+        rig.load(
+            "modem",
+            "local scope = require('scope')\nlocal M = {}\nfunction M.help() scope.log.info('mine') end\nreturn M\n",
+        );
+
+        rig.send(PluginEngineCommand::UserCommand {
+            plugin_name: "modem".to_string(),
+            command: "help".to_string(),
+            options: vec![],
+        });
+
+        rig.wait_for_log("mine");
+        assert!(
+            !rig.seen
+                .iter()
+                .any(|line| line.contains("Commands of plugin")),
             "{:#?}",
             rig.seen
         );

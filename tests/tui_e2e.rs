@@ -1404,6 +1404,38 @@ fn plugin_list_shows_installed_set() {
 }
 
 #[test]
+fn help_lists_the_commands_and_a_plugin_s_commands() {
+    // Issue #276: `!help` used to answer "Insufficient arguments".
+    let plugin_home = tempfile::tempdir().expect("plugin tempdir");
+    let plugin_path = plugin_home.path().join("helped.lua");
+    std::fs::write(
+        &plugin_path,
+        "local M = {}\nfunction M.reboot() end\nfunction M.on_load() end\nM.help = { reboot = 'Reboot it' }\nreturn M\n",
+    )
+    .expect("write plugin");
+
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_ready();
+
+    tui.type_text("!help");
+    tui.press_enter();
+    tui.wait_for("Commands (type them", SETTLE);
+    tui.wait_for("Stream a file", SETTLE);
+
+    tui.type_text("!plugin --help");
+    tui.press_enter();
+    tui.wait_for("!plugin uninstall <name>", SETTLE);
+
+    tui.type_text(&format!("!plugin load {}", plugin_path.to_str().unwrap()));
+    tui.press_enter();
+    tui.wait_for("loaded", SETTLE);
+
+    tui.type_text("!help helped");
+    tui.press_enter();
+    tui.wait_for("!helped reboot: Reboot it", SETTLE);
+}
+
+#[test]
 fn plugin_install_rejects_reserved_name() {
     // `scope`/`shell` are the bundled stdlib names; installing one must error and
     // not be persisted.
