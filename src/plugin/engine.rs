@@ -21,7 +21,10 @@ use crate::{
         mpmc::{Consumer, Producer},
         task::{Shared, Task},
     },
-    interfaces::{InterfaceCommand, InterfaceShared, InterfaceType, rtt_if::RttCommand},
+    interfaces::{
+        InterfaceCommand, InterfaceShared, InterfaceType, rtt_if::RttCommand,
+        serial_if::SerialCommand, sim_port::SIM_PORT,
+    },
     success, warning,
 };
 use chrono::Local;
@@ -110,6 +113,10 @@ pub enum PluginEngineCommand {
     SerialDisconnected {
         port: String,
         baudrate: u32,
+    },
+    /// Bytes written to the `sim` port, which reach the simulated device.
+    SimReceived {
+        message: Vec<u8>,
     },
     RttConnected {
         target: String,
@@ -524,6 +531,18 @@ impl PluginEngine {
                             );
                         }
                     }
+                    PluginEngineCommand::SimReceived { message } => {
+                        for plugin in plugin_list.values_mut() {
+                            if !plugin.defines(SIM_RECV_HOOK) {
+                                continue;
+                            }
+                            let data = RecvData {
+                                bytes: message.clone(),
+                                as_string: plugin.recv_as_string(),
+                            };
+                            plugin.spawn_method_call(&mut engine_gate, SIM_RECV_HOOK, data, false);
+                        }
+                    }
                     PluginEngineCommand::RttConnected { target, channel } => {
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
@@ -893,6 +912,22 @@ impl PluginEngine {
                         }
 
                         Some(PluginResponse::SerialSend)
+                    }
+                    super::messages::PluginExternalRequest::SimSend { message } => {
+                        if private.is_on_sim_port() {
+                            let _ = private
+                                .interface_cmd_sender
+                                .send(InterfaceCommand::Serial(SerialCommand::SimSend(message)));
+                        } else {
+                            warning!(
+                                private.logger,
+                                "Plugin requested :sim.send but the serial port is not \"{}\"; open it with `!serial connect {} <baud>`",
+                                SIM_PORT,
+                                SIM_PORT
+                            );
+                        }
+
+                        Some(PluginResponse::SimSend)
                     }
                     super::messages::PluginExternalRequest::SerialRecv { timeout } => {
                         match private.interface_type {
@@ -1784,6 +1819,9 @@ fn disconnected_recv(req: &PluginExternalRequest) -> PluginResponse {
 }
 
 /// The plugin hooks that receive data from the active interface (issue #250).
+/// Called with what is written to the `sim` port, as the simulated device.
+const SIM_RECV_HOOK: &str = "on_sim_recv";
+
 struct RecvHooks {
     /// The interface's module in `scope.lua` (`serial`, `rtt`).
     prefix: &'static str,
@@ -1842,6 +1880,14 @@ impl PluginEngineConnections {
                 matches!(rtt.mode, crate::interfaces::rtt_if::RttMode::Connected)
             }
         }
+    }
+
+    fn is_on_sim_port(&self) -> bool {
+        let shared = self
+            .interface_shared
+            .read()
+            .expect("Cannot get interface lock for read");
+        matches!(shared.deref(), InterfaceShared::Serial(serial) if serial.port == SIM_PORT)
     }
 
     /// Sends `message` on the active interface, as the plugin engine.
@@ -1911,8 +1957,9 @@ mod tests {
         task::Shared,
     };
     use crate::interfaces::{
-        InterfaceShared, InterfaceType,
-        serial_if::{SerialMode, SerialSetup, SerialShared},
+        InterfaceCommand, InterfaceShared, InterfaceType,
+        serial_if::{SerialCommand, SerialMode, SerialSetup, SerialShared},
+        sim_port::SIM_PORT,
     };
     use chrono::Local;
     use std::fs;
@@ -2086,6 +2133,8 @@ return M
         engine: Option<PluginEngine>,
         wire: Consumer<Arc<TimedBytes>>,
         device: Producer<Arc<TimedBytes>>,
+        interface: mpsc::Receiver<InterfaceCommand>,
+        on_sim_port: bool,
         logs: mpsc::Receiver<LogMessage>,
         graphics: mpsc::Receiver<GraphicsCommand>,
         seen: Vec<String>,
@@ -2099,6 +2148,14 @@ return M
         }
 
         fn with_link(tag: &str, mode: SerialMode) -> Self {
+            Self::build(tag, mode, false)
+        }
+
+        fn on_sim_port(tag: &str) -> Self {
+            Self::build(tag, SerialMode::Connected, true)
+        }
+
+        fn build(tag: &str, mode: SerialMode, on_sim_port: bool) -> Self {
             let tmp = TempDir::new(tag);
             let mut tx = Channel::default();
             let wire = tx.new_consumer();
@@ -2110,7 +2167,7 @@ return M
 
             let (logger, logs) = Logger::new("test".to_string());
             let interrupt = Arc::new(PluginInterrupt::default());
-            let (interface_sender, _) = mpsc::channel();
+            let (interface_sender, interface) = mpsc::channel();
             let (graphics_sender, graphics) = mpsc::channel();
             let (sender, receiver) = mpsc::channel();
             let engine = PluginEngine::spawn_plugin_engine(
@@ -2122,6 +2179,9 @@ return M
                     Shared::new(InterfaceShared::Serial({
                         let mut shared = SerialShared::new(SerialSetup::default());
                         shared.mode = mode;
+                        if on_sim_port {
+                            shared.port = SIM_PORT.to_string();
+                        }
                         shared
                     })),
                     100,
@@ -2141,6 +2201,8 @@ return M
                 engine: Some(engine),
                 wire,
                 device,
+                interface,
+                on_sim_port,
                 logs,
                 graphics,
                 seen: vec![],
@@ -2206,18 +2268,31 @@ return M
                     self.sent
                 );
                 while let Ok(command) = self.wire.try_recv() {
-                    if let Some(reply) = modem_reply(&command.message) {
-                        self.device.produce(Arc::new(TimedBytes {
-                            timestamp: Local::now(),
-                            message: reply.to_vec(),
-                        }));
+                    if self.on_sim_port {
+                        self.send(PluginEngineCommand::SimReceived {
+                            message: command.message.clone(),
+                        });
+                    } else if let Some(reply) = modem_reply(&command.message) {
+                        self.receive(reply);
                     }
                     self.sent.push(command.message.clone());
+                }
+                while let Ok(command) = self.interface.try_recv() {
+                    if let InterfaceCommand::Serial(SerialCommand::SimSend(bytes)) = command {
+                        self.receive(&bytes);
+                    }
                 }
                 self.seen
                     .extend(self.logs.try_iter().map(|log| log.message));
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+
+        fn receive(&self, bytes: &[u8]) {
+            self.device.produce(Arc::new(TimedBytes {
+                timestamp: Local::now(),
+                message: bytes.to_vec(),
+            }));
         }
 
         fn wait_for_log(&mut self, text: &str) {
@@ -2332,6 +2407,65 @@ return M
                 "[auto_test:test] [4/5] on_lte: pass",
                 "[auto_test:test] [5/5] apn: pass",
             ]
+        );
+    }
+
+    #[test]
+    fn the_example_suite_passes_against_the_simulated_modem() {
+        let mut rig = Rig::on_sim_port("example-sim");
+        rig.load("modem_sim", include_str!("../../plugins/modem_sim.lua"));
+        rig.load("auto_test", include_str!("../../plugins/auto_test.lua"));
+
+        rig.test(&["auto_test"]);
+        rig.wait_for_log("[auto_test:test] 5 passed, 0 failed, 0 skipped");
+
+        assert_eq!(
+            rig.report("[auto_test:test] ["),
+            [
+                "[auto_test:test] [1/5] sim_ready: pass",
+                "[auto_test:test] [2/5] signal: pass",
+                "[auto_test:test] [3/5] registered: pass",
+                "[auto_test:test] [4/5] on_lte: pass",
+                "[auto_test:test] [5/5] apn: pass",
+            ]
+        );
+    }
+
+    #[test]
+    fn sim_send_off_the_sim_port_is_dropped_with_a_warning() {
+        let mut rig = Rig::new("sim-off");
+        rig.load(
+            "device",
+            r#"
+local scope = require("scope")
+local M = {}
+function M.answer()
+    scope.sim.send("OK\r\n")
+    scope.log.info("answered")
+end
+return M
+"#,
+        );
+
+        rig.send(PluginEngineCommand::UserCommand {
+            plugin_name: "device".to_string(),
+            command: "answer".to_string(),
+            options: vec![],
+        });
+        rig.wait_for_log("answered");
+
+        assert_eq!(
+            rig.count("Plugin requested :sim.send but the serial port is not \"sim\""),
+            1,
+            "{:#?}",
+            rig.seen
+        );
+        assert!(
+            rig.interface.try_iter().all(|command| !matches!(
+                command,
+                InterfaceCommand::Serial(SerialCommand::SimSend(_))
+            )),
+            "nothing may reach the serial task off the sim port"
         );
     }
 

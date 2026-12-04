@@ -8,6 +8,7 @@ use crate::{
     interfaces::{
         InterfaceCommand, InterfaceShared,
         file_transfer::{CHUNK_SIZE, FileTransfer},
+        sim_port::{SIM_PORT, SimPort},
     },
     plugin::engine::PluginEngineCommand,
     success, warning,
@@ -32,6 +33,36 @@ use std::{
 type SerialPort = serialport::TTYPort;
 #[cfg(target_os = "windows")]
 type SerialPort = serialport::COMPort;
+
+enum Port {
+    Device(SerialPort),
+    Sim(SimPort),
+}
+
+impl Read for Port {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Port::Device(port) => port.read(buf),
+            Port::Sim(port) => port.read(buf),
+        }
+    }
+}
+
+impl Write for Port {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Port::Device(port) => port.write(buf),
+            Port::Sim(port) => port.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Port::Device(port) => port.flush(),
+            Port::Sim(port) => port.flush(),
+        }
+    }
+}
 
 pub struct SerialShared {
     pub port: String,
@@ -71,7 +102,11 @@ pub enum SerialCommand {
     Disconnect,
     Exit,
     Setup(SerialSetup),
-    SendFile { path: String },
+    SendFile {
+        path: String,
+    },
+    /// Bytes the simulated device sends, read from the `sim` port.
+    SimSend(Vec<u8>),
 }
 
 #[derive(Copy, Clone)]
@@ -220,6 +255,12 @@ impl SerialInterface {
                         Self::start_file_transfer(&shared, &mut transfer, &path, &logger);
                         None
                     }
+                    SerialCommand::SimSend(bytes) => {
+                        if let Some(Port::Sim(sim)) = serial.as_mut() {
+                            sim.send_from_device(&bytes);
+                        }
+                        None
+                    }
                 };
                 Self::set_mode(shared.clone(), new_mode);
             }
@@ -362,7 +403,7 @@ impl SerialInterface {
 
     fn connect(
         shared: Arc<RwLock<InterfaceShared>>,
-        serial: &mut Option<SerialPort>,
+        serial: &mut Option<Port>,
         logger: &Logger,
         plugin_engine_cmd_sender: &Sender<PluginEngineCommand>,
         last_open_error: &mut Option<String>,
@@ -397,6 +438,10 @@ impl SerialInterface {
         }
 
         let open = |port: &str| {
+            if port == SIM_PORT {
+                let sim = SimPort::new(plugin_engine_cmd_sender.clone());
+                return Ok((Port::Sim(sim), true));
+            }
             Self::open_device(
                 serialport::new(port, baudrate)
                     .data_bits(data_bits)
@@ -405,6 +450,7 @@ impl SerialInterface {
                     .stop_bits(stop_bits)
                     .timeout(Duration::from_millis(Self::SERIAL_TIMEOUT_MS)),
             )
+            .map(|(port, baud_applied)| (Port::Device(port), baud_applied))
         };
 
         // Try the known path first. If it's gone but we know the device's USB
@@ -424,6 +470,7 @@ impl SerialInterface {
 
         match connect_res {
             Ok((ser, baud_applied)) => {
+                let is_sim = matches!(ser, Port::Sim(_));
                 *serial = Some(ser);
                 *last_open_error = None;
 
@@ -434,7 +481,12 @@ impl SerialInterface {
                 // current device instead of a previously connected one. A failed
                 // enumeration (`Unknown`) keeps the current value, so a transient
                 // lookup error never wipes a learned identity.
-                let desired_usb_id = match Self::connected_identity(&connected_port) {
+                let identity = if is_sim {
+                    PortIdentity::NonUsb
+                } else {
+                    Self::connected_identity(&connected_port)
+                };
+                let desired_usb_id = match identity {
                     PortIdentity::Unknown => usb_id.clone(),
                     PortIdentity::NonUsb => None,
                     PortIdentity::Usb(info) => Some(info),
@@ -620,7 +672,7 @@ impl SerialInterface {
 
     fn disconnect(
         shared: Arc<RwLock<InterfaceShared>>,
-        serial: &mut Option<SerialPort>,
+        serial: &mut Option<Port>,
         logger: &Logger,
         plugin_engine_cmd_sender: &Sender<PluginEngineCommand>,
     ) -> Option<SerialMode> {
@@ -655,7 +707,7 @@ impl SerialInterface {
     fn setup(
         shared: Arc<RwLock<InterfaceShared>>,
         setup: SerialSetup,
-        serial: &mut Option<SerialPort>,
+        serial: &mut Option<Port>,
         logger: &Logger,
         plugin_engine_cmd_sender: &Sender<PluginEngineCommand>,
     ) -> Option<SerialMode> {
