@@ -247,6 +247,29 @@ impl Plugin {
             .collect()
     }
 
+    /// The descriptions in the plugin's `M.help` table (`command = "text"`),
+    /// shown by `!help <plugin>`. Anything that is not a string pair is
+    /// ignored; a `M.help` function is a command, not a table of texts.
+    pub fn help_texts(&self) -> std::collections::HashMap<String, String> {
+        let table: Table = self.lua.globals().get("M").unwrap();
+        let Ok(help) = table.get::<_, Table>("help") else {
+            return Default::default();
+        };
+
+        // Matched on the Lua type: converting to `String` would turn the
+        // number `3` into "3".
+        help.pairs::<Value, Value>()
+            .filter_map(Result::ok)
+            .filter_map(|pair| match pair {
+                (Value::String(key), Value::String(text)) => Some((
+                    key.to_str().ok()?.to_string(),
+                    text.to_str().ok()?.to_string(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the plugin asked, through `M.config.recv_as_string`, to get
     /// received data as a Lua string instead of a list of bytes.
     pub fn recv_as_string(&self) -> bool {
@@ -532,6 +555,31 @@ mod tests {
 
         // `test_` alone is not a test (see `tests`), so it stays a command.
         assert_eq!(plugin.commands(), ["status", "reboot", "test_"]);
+    }
+
+    #[test]
+    fn help_texts_come_from_the_help_table_and_skip_what_is_not_text() {
+        let plugin = plugin_from(
+            "texts",
+            "local M = { help = { status = 'Show it', odd = 3 } }\n\
+             function M.status() end\n\
+             return M\n",
+        );
+
+        assert_eq!(
+            plugin.help_texts().get("status").map(String::as_str),
+            Some("Show it")
+        );
+        assert_eq!(plugin.help_texts().len(), 1);
+        assert_eq!(plugin.commands(), ["status"]);
+    }
+
+    #[test]
+    fn a_help_function_is_a_command_with_no_texts() {
+        let plugin = plugin_from("fnhelp", "local M = {}\nfunction M.help() end\nreturn M\n");
+
+        assert!(plugin.help_texts().is_empty());
+        assert_eq!(plugin.commands(), ["help"]);
     }
 
     #[test]

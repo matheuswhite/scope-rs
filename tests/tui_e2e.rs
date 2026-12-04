@@ -1574,7 +1574,7 @@ fn help_lists_the_commands_and_a_plugin_s_commands() {
     let plugin_path = plugin_home.path().join("helped.lua");
     std::fs::write(
         &plugin_path,
-        "local M = {}\nfunction M.reboot() end\nfunction M.on_load() end\nreturn M\n",
+        "local M = {}\nfunction M.reboot() end\nfunction M.on_load() end\nM.help = { reboot = 'Reboot it' }\nreturn M\n",
     )
     .expect("write plugin");
 
@@ -1586,7 +1586,7 @@ fn help_lists_the_commands_and_a_plugin_s_commands() {
     tui.wait_for("Commands (type them", SETTLE);
     tui.wait_for("Stream a file", SETTLE);
 
-    tui.type_text("!plugin help");
+    tui.type_text("!plugin --help");
     tui.press_enter();
     tui.wait_for("!plugin uninstall <name>", SETTLE);
 
@@ -1596,7 +1596,7 @@ fn help_lists_the_commands_and_a_plugin_s_commands() {
 
     tui.type_text("!help helped");
     tui.press_enter();
-    tui.wait_for("!helped reboot", SETTLE);
+    tui.wait_for("!helped reboot: Reboot it", SETTLE);
 }
 
 #[test]
