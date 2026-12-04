@@ -2142,6 +2142,7 @@ impl InputsConnections {
             hints: vec![
                 "Type @ to place a tag",
                 "Type $ to start a hex sequence",
+                "Type !help to list the commands, or !help <command> for one",
                 "Type !rename <name> to rename the session record",
                 "Type !filter <pattern> to show only matching received messages",
                 "Type !mute <pattern> to hide matching received messages",

@@ -17,7 +17,7 @@ pub const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "help",
         usage: &["!help", "!help <command>", "!help <plugin>"],
-        summary: "List the commands, or explain one command or the commands of a loaded plugin",
+        summary: "List the commands, or explain one command or a loaded plugin (also: !<command> -h)",
     },
     CommandHelp {
         name: "serial",
@@ -101,27 +101,15 @@ pub const COMMANDS: &[CommandHelp] = &[
     },
 ];
 
-/// Commands that take subcommands, where a bare `help` can never be a value.
-const SUBCOMMAND_STYLE: &[&str] = &["serial", "rtt", "plugin"];
-
 pub fn find(name: &str) -> Option<&'static CommandHelp> {
     COMMANDS.iter().find(|command| command.name == name)
 }
 
 /// Whether `!<command> <args>` is a request for that command's help: `-h` or
-/// `--help` for any built-in command, and a bare `help` for the ones with
-/// subcommands. Not a bare `help` for `!filter`, `!rename`, `!send_file`…:
-/// there it is a legitimate value (`!filter help` greps for "help").
+/// `--help`, alone, after a built-in command. A bare `help` is not one, since
+/// it is a legitimate value for `!filter`, `!rename`, `!send_file`…
 pub fn is_help_request(command: &str, args: &[String]) -> bool {
-    if find(command).is_none() {
-        return false;
-    }
-
-    match args {
-        [arg] if arg == "-h" || arg == "--help" => true,
-        [arg] if arg == "help" => SUBCOMMAND_STYLE.contains(&command),
-        _ => false,
-    }
+    find(command).is_some() && matches!(args, [arg] if arg == "-h" || arg == "--help")
 }
 
 /// The lines `!help` prints: every command, one per line.
@@ -245,19 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_help_is_a_request_only_where_it_cannot_be_a_value() {
-        assert!(is_help_request("plugin", &args(&["help"])));
-        assert!(is_help_request("serial", &args(&["help"])));
-        assert!(is_help_request("rtt", &args(&["help"])));
-        // These take free-form arguments: `!filter help` greps for "help".
-        assert!(!is_help_request("filter", &args(&["help"])));
-        assert!(!is_help_request("rename", &args(&["help"])));
-        assert!(!is_help_request("send_file", &args(&["help"])));
+    fn a_bare_help_is_never_a_request() {
+        // It is a value: `!filter help` greps for "help".
+        for command in ["filter", "rename", "send_file", "plugin", "serial", "rtt"] {
+            assert!(!is_help_request(command, &args(&["help"])), "{command}");
+        }
     }
 
     #[test]
     fn help_with_more_arguments_is_not_a_request() {
-        assert!(!is_help_request("plugin", &args(&["load", "help"])));
+        assert!(!is_help_request("plugin", &args(&["load", "--help"])));
         assert!(!is_help_request("plugin", &[]));
     }
 

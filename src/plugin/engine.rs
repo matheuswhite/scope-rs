@@ -497,7 +497,9 @@ impl PluginEngine {
 
                         // `!<plugin> help` explains the plugin, unless the
                         // plugin brings a `help` command of its own.
-                        if command == "help" && !plugin.defines("help") {
+                        if matches!(command.as_str(), "help" | "-h" | "--help")
+                            && !plugin.defines("help")
+                        {
                             log_plugin_help(&plugin_name, plugin, &private.logger);
                             continue 'plugin_engine_loop;
                         }
@@ -1562,17 +1564,39 @@ impl Suites {
 
 /// Answers `Unloaded` to every request of `calls` still waiting in the
 /// engine, which stops those calls.
-/// What `!help <plugin>` prints: the commands the plugin exports.
+/// What `!help <plugin>` prints: the commands the plugin exports (with the
+/// text of its `M.help` table, if any) and the tests `!test` can run.
 fn log_plugin_help(name: &str, plugin: &Plugin, logger: &Logger) {
     let commands = plugin.commands();
-    if commands.is_empty() {
+    let tests = plugin.tests();
+    if commands.is_empty() && tests.is_empty() {
         info!(logger, "Plugin \"{}\" has no commands", name);
         return;
     }
 
-    info!(logger, "Commands of plugin \"{}\":", name);
-    for command in commands {
-        info!(logger, "  !{} {}", name, command);
+    if !commands.is_empty() {
+        let texts = plugin.help_texts();
+        info!(logger, "Commands of plugin \"{}\":", name);
+        for command in commands {
+            match texts.get(&command) {
+                Some(text) => info!(logger, "  !{} {}: {}", name, command, text),
+                None => info!(logger, "  !{} {}", name, command),
+            }
+        }
+    }
+
+    if !tests.is_empty() {
+        let short = tests
+            .iter()
+            .map(|test| test.strip_prefix(suite::TEST_PREFIX).unwrap_or(test))
+            .collect::<Vec<_>>();
+        info!(
+            logger,
+            "Tests of plugin \"{}\": {} (run with !test {} [<test> ...])",
+            name,
+            short.join(", "),
+            name
+        );
     }
 }
 
@@ -2963,6 +2987,7 @@ return M
         function M.status() end\n\
         function M.test_one() end\n\
         function M.reboot() end\n\
+        M.help = { reboot = 'Reboot it' }\n\
         return M\n";
 
     #[test]
@@ -2973,7 +2998,7 @@ return M
         rig.send(PluginEngineCommand::PluginHelp {
             plugin_name: "modem".to_string(),
         });
-        rig.wait_for_log("!modem reboot");
+        rig.wait_for_log("Tests of plugin");
 
         let lines = rig.report("[test] ");
         let lines = lines
@@ -2986,7 +3011,8 @@ return M
             [
                 "[test] Commands of plugin \"modem\":",
                 "[test]   !modem status",
-                "[test]   !modem reboot",
+                "[test]   !modem reboot: Reboot it",
+                "[test] Tests of plugin \"modem\": one (run with !test modem [<test> ...])",
             ],
             "{:#?}",
             rig.seen
@@ -2996,7 +3022,7 @@ return M
     #[test]
     fn help_of_a_plugin_without_commands_says_so() {
         let mut rig = Rig::new("help-bare");
-        rig.load("modem", ONE_TEST);
+        rig.load("modem", "return {}\n");
 
         rig.send(PluginEngineCommand::PluginHelp {
             plugin_name: "modem".to_string(),
