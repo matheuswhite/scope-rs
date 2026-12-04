@@ -93,8 +93,9 @@ fn run_headless(
     // driven purely over pipes (no controlling terminal), there is nothing to
     // set raw — skip it instead of aborting, so an AI can bridge over stdio.
     let raw_mode = enable_raw_mode().is_ok();
-    // A pipe or a file (a CI log) gets plain text: no colors, no prompt.
+    // A pipe or a file (a CI log) gets plain text, without colors.
     let ansi = io::stdout().is_terminal();
+    let prompt = Prompt::detect();
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
@@ -131,9 +132,7 @@ fn run_headless(
             // On return from command mode, wipe the prompt line and flush the
             // output that was held back while it was up.
             if !prev_raw {
-                if ansi {
-                    let _ = write!(out, "\r\x1b[2K");
-                }
+                prompt.draw(&mut out, "\r\x1b[2K");
                 if !held.is_empty() {
                     let _ = out.write_all(&held);
                     held.clear();
@@ -181,7 +180,7 @@ fn run_headless(
                 prompt_dirty = true;
             }
 
-            if prompt_dirty && ansi {
+            if prompt_dirty {
                 // `> ` occupies columns 1-2 (1-based), so the first typed
                 // character sits at column 3; place the cursor at `3 + cursor`.
                 // The prompt never blanks — it blinks between inverted (the theme's
@@ -189,20 +188,21 @@ fn run_headless(
                 // in that color
                 // on the default background, so it stays readable while drawing
                 // the eye and standing out from raw device output.
-                let prompt = theme().log_warning;
+                let color = theme().log_warning;
                 let sgr = if inverted {
-                    colors_sgr(Palette::fg(prompt), prompt)
+                    colors_sgr(Palette::fg(color), color)
                 } else {
-                    format!("\x1b[{}m", Palette::sgr_fg(prompt))
+                    format!("\x1b[{}m", Palette::sgr_fg(color))
                 };
-                let _ = write!(
-                    out,
-                    "\r\x1b[2K{}> {}\x1b[0m\r\x1b[{}G",
-                    sgr,
-                    command_line,
-                    3 + cursor
+                prompt.draw(
+                    &mut out,
+                    &format!(
+                        "\r\x1b[2K{}> {}\x1b[0m\r\x1b[{}G",
+                        sgr,
+                        command_line,
+                        3 + cursor
+                    ),
                 );
-                let _ = out.flush();
                 last_cmd = command_line;
                 prompt_dirty = false;
             }
@@ -218,8 +218,8 @@ fn run_headless(
     }
 
     // A `Ctrl+K` `Ctrl+Q` quit leaves the prompt up.
-    if !prev_raw && ansi {
-        let _ = write!(out, "\r\x1b[2K");
+    if !prev_raw {
+        prompt.draw(&mut out, "\r\x1b[2K");
     }
     let _ = out.write_all(&held);
     // A `--test` run quits right after its last log, often why the run failed.
@@ -235,6 +235,37 @@ fn run_headless(
     let _ = out.flush();
     if raw_mode {
         let _ = disable_raw_mode();
+    }
+}
+
+/// Where the `Ctrl+K` prompt is drawn: on stdout when it is a terminal, else
+/// on stderr when that one is (`scope --headless … | tee log`), else nowhere.
+#[derive(Clone, Copy)]
+enum Prompt {
+    Stdout,
+    Stderr,
+    Hidden,
+}
+
+impl Prompt {
+    fn detect() -> Self {
+        if io::stdout().is_terminal() {
+            Self::Stdout
+        } else if io::stderr().is_terminal() {
+            Self::Stderr
+        } else {
+            Self::Hidden
+        }
+    }
+
+    fn draw(self, stdout: &mut impl Write, text: &str) {
+        let _ = match self {
+            Self::Stdout => stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush()),
+            Self::Stderr => io::stderr().write_all(text.as_bytes()),
+            Self::Hidden => Ok(()),
+        };
     }
 }
 
