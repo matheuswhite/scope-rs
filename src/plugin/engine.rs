@@ -1,5 +1,5 @@
 use super::{
-    Plugin, PluginInterrupt, PluginUnloadMode, RecvData, SUITE_STOPPED,
+    Interruption, Plugin, PluginInterrupt, PluginUnloadMode, RecvData,
     bridge::PluginEngineGate,
     installed::Installed,
     line_waiter::{LineWaiter, WaitError, WaitQueue},
@@ -141,7 +141,8 @@ pub enum SuiteReport {
         passed: usize,
         failed: usize,
         skipped: usize,
-        /// `!test stop`, or unloading its plugin, cut it short.
+        /// It ended before its last test: `!test stop`, unloading its plugin,
+        /// or an error in the runner cut it short.
         stopped: bool,
     },
     /// The suite did not start.
@@ -399,14 +400,8 @@ impl PluginEngine {
                             continue 'plugin_engine_loop;
                         }
 
-                        // Delete the staged copy so it's gone from the plugins
-                        // folder. A missing file is fine (already gone); any other
-                        // error is a non-fatal warning — the manifest, which drives
-                        // auto-load, is already updated. A bundled stdlib file is
-                        // never deleted: a manifest can only list `scope`/`shell`
-                        // when hand-edited, and the library belongs to every loaded
-                        // plugin, not to the one uninstalled (the manifest entry is
-                        // still cleaned above).
+                        // The bundled modules (scope, shell, codec/at) serve
+                        // every plugin, so an uninstall never deletes them.
                         let staged_name = format!("{}.lua", plugin_name);
                         let is_stdlib = STDLIB.iter().any(|(lib, _)| *lib == staged_name);
                         let staged = dir.join(&staged_name);
@@ -551,44 +546,11 @@ impl PluginEngine {
                             continue 'plugin_engine_loop;
                         }
 
-                        let catalog = plugin_list
-                            .iter()
-                            .map(|(name, plugin)| (name.clone(), plugin.tests()))
-                            .collect::<Vec<_>>();
-                        let selection = match suite::select(&args, &catalog) {
-                            Ok(selection) => selection,
-                            Err(err) => {
-                                error!(private.logger, "{}", err);
-                                send_report(report, SuiteReport::NotRun);
-                                continue 'plugin_engine_loop;
-                            }
-                        };
-
-                        if suites.has(&selection.plugin) {
-                            error!(
-                                private.logger,
-                                "A test suite of plugin \"{}\" is already running or waiting",
-                                selection.plugin
-                            );
-                            send_report(report, SuiteReport::NotRun);
-                            continue 'plugin_engine_loop;
-                        }
-
-                        if let Some((running, _)) = &suites.running {
-                            info!(
-                                private.logger,
-                                "Test suite of \"{}\" queued: it runs after the one of \"{}\"",
-                                selection.plugin,
-                                running
-                            );
-                            suites.queued.push_back((selection, report));
-                            continue 'plugin_engine_loop;
-                        }
-
-                        Self::start_suite(
-                            selection,
+                        Self::run_tests(
+                            args,
                             report,
                             &mut plugin_list,
+                            &reloads,
                             &mut engine_gate,
                             &mut suites,
                             &private,
@@ -820,18 +782,14 @@ impl PluginEngine {
                         .iter()
                         .chain(rtt_read_reqs.iter())
                         .any(|req| req.method_id == *suite_call))
-                && let Some(ms) = plugin.take_expired_test_timeout(Instant::now())
+                && let Some(ms) = plugin.expired_test_timeout(Instant::now())
             {
                 cancel_calls(
                     &HashSet::from([*suite_call]),
                     &mut waits,
                     [&mut interface_recv_reqs, &mut rtt_read_reqs],
                     &engine_gate,
-                    || {
-                        PluginResponse::Raise(format!(
-                            "the test ran past config.test_timeout ({ms} ms)"
-                        ))
-                    },
+                    || PluginResponse::Raise(Interruption::TimedOut(ms).to_string()),
                 );
             }
 
@@ -1186,6 +1144,18 @@ impl PluginEngine {
 
             send_next_wait(&mut waits, &private, &engine_gate);
 
+            for (args, report) in suites.take_reloaded(&reloads) {
+                Self::run_tests(
+                    args,
+                    report,
+                    &mut plugin_list,
+                    &reloads,
+                    &mut engine_gate,
+                    &mut suites,
+                    &private,
+                );
+            }
+
             if suites.running.is_none()
                 && let Some((next, report)) = suites.queued.pop_front()
             {
@@ -1422,6 +1392,59 @@ impl PluginEngine {
         }
     }
 
+    /// `!test <args>`: starts the suite they select, or queues it behind the
+    /// running one, or holds it until its plugin's reload is done.
+    fn run_tests(
+        args: Vec<String>,
+        report: Option<Sender<SuiteReport>>,
+        plugin_list: &mut HashMap<Arc<String>, Plugin>,
+        reloads: &HashMap<Arc<String>, Plugin>,
+        gate: &mut PluginEngineGate,
+        suites: &mut Suites,
+        private: &PluginEngineConnections,
+    ) {
+        let catalog = plugin_list
+            .iter()
+            .map(|(name, plugin)| (name.clone(), plugin.tests()))
+            .collect::<Vec<_>>();
+        let selection = match suite::select(&args, &catalog) {
+            Ok(selection) => selection,
+            Err(err) => {
+                error!(private.logger, "{}", err);
+                send_report(report, SuiteReport::NotRun);
+                return;
+            }
+        };
+
+        if suites.has(&selection.plugin) {
+            error!(
+                private.logger,
+                "A test suite of plugin \"{}\" is already running or waiting", selection.plugin
+            );
+            send_report(report, SuiteReport::NotRun);
+            return;
+        }
+
+        // The tests are selected again from the reloaded plugin.
+        if reloads.contains_key(&selection.plugin) {
+            suites.reloading.push((selection.plugin, args, report));
+            return;
+        }
+
+        if let Some((running, _)) = &suites.running {
+            info!(
+                private.logger,
+                "Test suite of \"{}\" queued: it runs after the one of \"{}\"",
+                selection.plugin,
+                running
+            );
+            suites.queued.push_back((selection, report));
+            return;
+        }
+
+        Self::start_suite(selection, report, plugin_list, gate, suites, private);
+    }
+
     fn start_suite(
         selection: suite::Selection,
         report: Option<Sender<SuiteReport>>,
@@ -1459,6 +1482,7 @@ impl PluginEngine {
                 suites.passed = 0;
                 suites.failed = 0;
                 suites.skipped = 0;
+                suites.total = total;
             }
             None => {
                 error!(
@@ -1471,6 +1495,9 @@ impl PluginEngine {
     }
 }
 
+/// A `!test`'s plugin, its args and who learns how the suite ended.
+type HeldSuite = (Arc<String>, Vec<String>, Option<Sender<SuiteReport>>);
+
 /// The `!test` suites: one runs at a time, so that two suites never talk to
 /// the device at once; the others wait their turn.
 #[derive(Default)]
@@ -1478,13 +1505,16 @@ struct Suites {
     running: Option<(Arc<String>, u64)>,
     /// `!test stop` asked the running suite to end.
     stopping: bool,
-    /// The running suite's results so far.
+    /// The running suite's results so far, out of its `total` tests.
     passed: usize,
     failed: usize,
     skipped: usize,
+    total: usize,
     /// Who learns how the running suite ended.
     report: Option<Sender<SuiteReport>>,
     queued: VecDeque<(suite::Selection, Option<Sender<SuiteReport>>)>,
+    /// The `!test` args of suites whose plugin is being reloaded.
+    reloading: Vec<HeldSuite>,
 }
 
 impl Suites {
@@ -1502,6 +1532,21 @@ impl Suites {
                 .queued
                 .iter()
                 .any(|(queued, _)| &queued.plugin == plugin)
+            || self.reloading.iter().any(|(held, ..)| held == plugin)
+    }
+
+    /// The `!test` args held for plugins whose reload is now done.
+    fn take_reloaded(
+        &mut self,
+        reloads: &HashMap<Arc<String>, Plugin>,
+    ) -> Vec<(Vec<String>, Option<Sender<SuiteReport>>)> {
+        let (done, held) = std::mem::take(&mut self.reloading)
+            .into_iter()
+            .partition(|(plugin, ..)| !reloads.contains_key(plugin));
+        self.reloading = held;
+        done.into_iter()
+            .map(|(_, args, report)| (args, report))
+            .collect()
     }
 
     /// The running suite is over: tell whoever waits for it how it went.
@@ -1511,13 +1556,14 @@ impl Suites {
         if let Some((_, suite)) = self.running.take() {
             private.report_suite(TestEvent::Finished { suite });
         }
+        let reported = self.passed + self.failed + self.skipped;
         send_report(
             self.report.take(),
             SuiteReport::Finished {
                 passed: self.passed,
                 failed: self.failed,
                 skipped: self.skipped,
-                stopped: self.stopping,
+                stopped: self.stopping || reported < self.total,
             },
         );
         self.stopping = false;
@@ -1558,20 +1604,21 @@ fn stop_suites(
 ) {
     let dropped = std::mem::take(&mut suites.queued)
         .into_iter()
-        .map(|(_, report)| send_report(report, SuiteReport::NotRun))
+        .map(|(_, report)| report)
+        .chain(
+            std::mem::take(&mut suites.reloading)
+                .into_iter()
+                .map(|(.., report)| report),
+        )
+        .map(|report| send_report(report, SuiteReport::NotRun))
         .count();
 
     match &suites.running {
         Some((plugin, method_id)) => {
             suites.stopping = true;
-            let stopped_a_wait =
-                cancel_calls(&HashSet::from([*method_id]), waits, reqs, gate, || {
-                    PluginResponse::Raise(SUITE_STOPPED.to_string())
-                });
-            // Without a wait to stop, the suite's hook or sys.sleep_ms does.
-            if stopped_a_wait {
-                private.interrupt.stop_suite.store(false, Ordering::Relaxed);
-            }
+            cancel_calls(&HashSet::from([*method_id]), waits, reqs, gate, || {
+                PluginResponse::Raise(Interruption::Stopped.to_string())
+            });
             info!(private.logger, "Stopping the test suite of \"{}\"", plugin);
         }
         None => {
@@ -2329,6 +2376,33 @@ return M
 "#;
 
     #[test]
+    fn a_suite_asked_for_during_a_reload_runs_on_the_reloaded_plugin() {
+        let mut rig = Rig::new("reload-test");
+        rig.load("demo", RESULTS_PLUGIN);
+
+        let source = rig.tmp.path().join("demo.lua");
+        fs::write(
+            &source,
+            "local M = {}\nfunction M.test_one() end\nfunction M.test_two() end\nreturn M\n",
+        )
+        .unwrap();
+        rig.send(PluginEngineCommand::LoadPlugin {
+            filepath: source.to_str().unwrap().to_string(),
+        });
+        let outcome = run_with_report(&rig, "demo");
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 2,
+                failed: 0,
+                skipped: 0,
+                stopped: false,
+            })
+        );
+    }
+
+    #[test]
     fn a_suite_reports_each_result_to_the_test_panel() {
         let mut rig = Rig::new("panel");
         rig.load("demo", RESULTS_PLUGIN);
@@ -2702,12 +2776,12 @@ return M
         std::thread::sleep(Duration::from_millis(100));
         rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
         rig.test(&["stop"]);
-        rig.wait_for_log("skipped");
+        rig.wait_for_log("passed,");
 
         assert_eq!(
             rig.report("[modem:test]"),
             [
-                "[modem:test] sleep: 6: the suite was stopped by !test stop",
+                "[modem:test] sleep: skipped: 6: the suite was stopped by !test stop",
                 "[modem:test] [1/2] sleep: skip",
                 "[modem:test] the suite was stopped by !test stop",
                 "[modem:test] 0 passed, 0 failed, 2 skipped",
@@ -2726,18 +2800,154 @@ return M
         std::thread::sleep(Duration::from_millis(100));
         rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
         rig.test(&["stop"]);
-        rig.wait_for_log("skipped");
+        rig.wait_for_log("passed,");
 
         assert_eq!(
             rig.report("[modem:test]"),
             [
-                "[modem:test] loop: the suite was stopped by !test stop",
+                "[modem:test] loop: skipped: the suite was stopped by !test stop",
                 "[modem:test] [1/3] loop: skip",
                 "[modem:test] the suite was stopped by !test stop",
                 "[modem:test] 0 passed, 0 failed, 3 skipped",
             ],
             "{:#?}",
             rig.seen
+        );
+    }
+
+    fn run_with_report(rig: &Rig, plugin: &str) -> mpsc::Receiver<super::SuiteReport> {
+        let (report, outcome) = mpsc::channel();
+        rig.send(PluginEngineCommand::RunTests {
+            args: vec![plugin.to_string()],
+            report: Some(report),
+        });
+        outcome
+    }
+
+    #[test]
+    fn a_test_interrupted_by_a_stop_is_skipped_in_the_report_and_on_the_panel() {
+        let mut rig = Rig::new("stop-report");
+        rig.load("modem", &SLEEP_PLUGIN.replace("TIMEOUT", "nil"));
+
+        let outcome = run_with_report(&rig, "modem");
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 2,
+                stopped: true,
+            })
+        );
+        let outcomes = rig
+            .suite_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TestEvent::Result { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, [TestOutcome::Skip, TestOutcome::Skip]);
+    }
+
+    const STUBBORN_PLUGIN: &str = r#"
+local M = { config = { test_timeout = TIMEOUT } }
+
+function M.test_stubborn()
+    while true do
+        pcall(function()
+            for _ = 1, 1000 do end
+        end)
+    end
+end
+
+function M.test_next() end
+
+return M
+"#;
+
+    #[test]
+    fn a_test_that_catches_the_stop_is_interrupted_until_it_ends() {
+        let mut rig = Rig::new("stubborn-stop");
+        rig.load("modem", &STUBBORN_PLUGIN.replace("TIMEOUT", "nil"));
+
+        rig.test(&["modem"]);
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+        rig.wait_for_log("passed,");
+
+        assert!(
+            rig.seen
+                .iter()
+                .any(|line| line == "[modem:test] 0 passed, 0 failed, 2 skipped"),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn a_test_that_catches_its_timeout_is_interrupted_until_it_ends() {
+        let mut rig = Rig::new("stubborn-timeout");
+        rig.load("modem", &STUBBORN_PLUGIN.replace("TIMEOUT", "200"));
+
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed,");
+
+        assert_eq!(
+            rig.report("[modem:test] [")
+                .into_iter()
+                .chain(rig.report("[modem:test] 1 passed"))
+                .collect::<Vec<_>>(),
+            [
+                "[modem:test] [1/2] stubborn: fail",
+                "[modem:test] [2/2] next: pass",
+                "[modem:test] 1 passed, 1 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn a_suite_that_ends_before_its_last_test_is_reported_as_stopped() {
+        let mut rig = Rig::new("cut-short");
+        rig.load("modem", &loop_plugin(None));
+
+        let outcome = run_with_report(&rig, "modem");
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.exiting.store(true, Ordering::Relaxed);
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                stopped: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_test_timeout_that_is_not_whole_fails_every_test() {
+        let mut rig = Rig::new("bad-timeout");
+        rig.load("modem", &SLEEP_PLUGIN.replace("TIMEOUT", "1.5"));
+
+        let outcome = run_with_report(&rig, "modem");
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 2,
+                skipped: 0,
+                stopped: false,
+            })
         );
     }
 

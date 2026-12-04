@@ -16,6 +16,7 @@ use bridge::PluginEngineGate;
 use method_call::{Entry, PluginMethodCall};
 use mlua::{Function, IntoLua, IntoLuaMulti, Lua, LuaOptions, Table, Value};
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,11 +29,38 @@ use std::time::{Duration, Instant};
 pub struct PluginInterrupt {
     /// Scope is exiting: the running suite stops at once.
     pub exiting: AtomicBool,
-    /// `!test stop`: the running suite stops, once.
+    /// `!test stop`: the running test is interrupted until its result is in.
     pub stop_suite: AtomicBool,
 }
 
 pub const SUITE_STOPPED: &str = "the suite was stopped by !test stop";
+
+/// Why the running suite's Lua code must stop now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Interruption {
+    Exiting,
+    Stopped,
+    /// The test ran past its `config.test_timeout`, in ms.
+    TimedOut(u64),
+}
+
+impl Interruption {
+    /// Whether it also breaks into the runner in `scope.lua`: a stop or a
+    /// timeout ends only the test, so that the runner still reports it.
+    pub fn stops_the_runner(self) -> bool {
+        matches!(self, Self::Exiting)
+    }
+}
+
+impl fmt::Display for Interruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exiting => write!(f, "scope is exiting"),
+            Self::Stopped => write!(f, "{SUITE_STOPPED}"),
+            Self::TimedOut(ms) => write!(f, "the test ran past config.test_timeout ({ms} ms)"),
+        }
+    }
+}
 
 /// When the running test must end, and its `config.test_timeout` in ms.
 pub type TestDeadline = Arc<Mutex<Option<(Instant, u64)>>>;
@@ -200,16 +228,9 @@ impl Plugin {
             timeout_ms.map(|ms| (Instant::now() + Duration::from_millis(ms), ms));
     }
 
-    /// The running test's timeout in ms, once its deadline has passed; it is
-    /// then cleared.
-    pub fn take_expired_test_timeout(&self, now: Instant) -> Option<u64> {
-        let mut deadline = self.deadline.lock().unwrap();
-        let (at, ms) = (*deadline)?;
-        if now < at {
-            return None;
-        }
-        *deadline = None;
-        Some(ms)
+    /// The running test's timeout in ms, once its deadline has passed.
+    pub fn expired_test_timeout(&self, now: Instant) -> Option<u64> {
+        expired(&self.deadline, now)
     }
 
     /// The keys of `M.config` scope does not know, sorted.
@@ -263,7 +284,7 @@ impl Plugin {
         self.spawn(
             gate,
             "test",
-            tests,
+            (tests, SUITE_STOPPED),
             Entry::TestSuite(Arc::new(move || suite_interrupted(&interrupt, &deadline))),
         )
     }
@@ -296,22 +317,23 @@ impl Plugin {
     }
 }
 
-/// Why the running suite's Lua code must stop now, if it must.
-fn suite_interrupted(interrupt: &PluginInterrupt, deadline: &TestDeadline) -> Option<String> {
+/// Why the running suite's Lua code must stop now, if it must. A stop or a
+/// timeout holds until the test's result is in, even if the test catches it.
+fn suite_interrupted(interrupt: &PluginInterrupt, deadline: &TestDeadline) -> Option<Interruption> {
     if interrupt.exiting.load(Ordering::Relaxed) {
-        return Some("scope is exiting".to_string());
+        return Some(Interruption::Exiting);
     }
-    if interrupt.stop_suite.swap(false, Ordering::Relaxed) {
-        return Some(SUITE_STOPPED.to_string());
+    if interrupt.stop_suite.load(Ordering::Relaxed) {
+        return Some(Interruption::Stopped);
     }
+    expired(deadline, Instant::now()).map(Interruption::TimedOut)
+}
 
-    let mut deadline = deadline.lock().unwrap();
-    let (at, ms) = (*deadline)?;
-    if Instant::now() < at {
-        return None;
-    }
-    *deadline = None;
-    Some(format!("the test ran past config.test_timeout ({ms} ms)"))
+fn expired(deadline: &TestDeadline, now: Instant) -> Option<u64> {
+    deadline
+        .lock()
+        .unwrap()
+        .and_then(|(at, ms)| (now >= at).then_some(ms))
 }
 
 /// Received bytes handed to a receive hook: a list of bytes, or a Lua string

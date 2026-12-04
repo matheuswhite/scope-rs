@@ -668,7 +668,7 @@ local function default_teardown_suite(results)
     end
 end
 
-local function run_test(plugin, fn_name, name, fixture, setup_test)
+local function run_test(plugin, fn_name, name, fixture, setup_test, stop_message)
     local ok, err = pcall(setup_test, name, fixture)
     local label = name .. " (setup_test)"
 
@@ -677,19 +677,20 @@ local function run_test(plugin, fn_name, name, fixture, setup_test)
         label = name
     end
 
+    -- A test that `!test stop` interrupts is skipped, not failed.
+    if not ok and stop_message and tostring(err):find(stop_message, 1, true) then
+        err = setmetatable({ kind = "skip", msg = describe(err) }, Signal)
+    end
+
     local result = result_of(ok, err)
     report(label, result, err)
 
     return result, reason(result, err)
 end
 
-local function check_test_timeout(timeout)
-    if timeout ~= nil and not is_whole(timeout) then
-        error("config.test_timeout must be a whole number of milliseconds", 0)
-    end
-end
-
-function M.test._run_suite(plugin, tests)
+--- Runs `tests` and reports each result; `stop_message` is the error scope
+--- raises in a test that `!test stop` interrupts.
+function M.test._run_suite(plugin, tests, stop_message)
     local noop = function() end
     local setup_suite = plugin.setup_suite or noop
     local teardown_suite = plugin.teardown_suite or default_teardown_suite
@@ -711,6 +712,12 @@ function M.test._run_suite(plugin, tests)
         fixture = nil
     end
 
+    local timeout = plugin.config and plugin.config.test_timeout
+    if suite_result == nil and timeout ~= nil and not is_whole(timeout) then
+        suite_result, suite_reason = "fail", "not run: config.test_timeout is not a whole number"
+        M.log.error("config.test_timeout must be a whole number of milliseconds, so no test ran")
+    end
+
     local unknown = M._unknown_config_keys(plugin)
     if #unknown > 0 then
         M.log.warning("scope does not know M.config." .. table.concat(unknown, ", M.config.") .. "; check the spelling")
@@ -724,17 +731,12 @@ function M.test._run_suite(plugin, tests)
         if stopped then
             result, message = "skip", "not run: the suite was stopped"
         elseif result == nil then
-            local timeout = plugin.config and plugin.config.test_timeout
-            check_test_timeout(timeout)
             request({ ":test.begin", index, timeout })
-            result, message = run_test(plugin, fn_name, name, fixture, setup_test)
+            result, message = run_test(plugin, fn_name, name, fixture, setup_test, stop_message)
         end
 
-        if request({ ":test.result", index, result }).stopping and not stopped then
+        if request({ ":test.result", index, result }).stopping then
             stopped = true
-            if result ~= "pass" and suite_result == nil then
-                result, message = "skip", "stopped by !test stop"
-            end
         end
 
         if suite_result == nil and message ~= "not run: the suite was stopped" then

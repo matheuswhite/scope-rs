@@ -309,7 +309,6 @@ impl<K> WaitQueue<K> {
         Some((active.key, result))
     }
 
-    /// Ends the call that was sent and has waited past its timeout.
     /// Ends the call that was sent without waiting for its reply, as the link
     /// it was sent on is gone.
     pub fn abort_active(&mut self) -> Option<K> {

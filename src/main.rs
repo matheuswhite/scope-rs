@@ -86,7 +86,8 @@ struct Cli {
     plugins: Vec<PathBuf>,
     /// Run a test suite at start-up, as `!test` does (e.g. `--test modem` or
     /// `--test "modem cops"`), then quit. The exit code is 0 when no test
-    /// failed, 1 when one did, and 2 when the suite did not run to its end.
+    /// failed, 3 when one did, and 4 when the suite did not run to its end; 1
+    /// is a failed start-up and 2 a wrong argument, as without `--test`.
     #[clap(long, value_name = "SUITE")]
     test: Option<String>,
 }
@@ -350,6 +351,11 @@ fn app_serial(
     Ok(finish_run(run))
 }
 
+/// The exit codes of a `--test` run, apart from those of a failed start-up (1)
+/// and of a wrong argument (2).
+const TEST_FAILED: i32 = 3;
+const SUITE_CUT_SHORT: i32 = 4;
+
 /// How long a `--test` run waits for the interface to connect before it starts
 /// the suite anyway (its calls to the device then fail with "disconnected").
 const TEST_CONNECT_WAIT: Duration = Duration::from_secs(10);
@@ -408,16 +414,16 @@ fn finish_run(run: Option<SuiteReport>) -> i32 {
             println!("Test suite: {passed} passed, {failed} failed, {skipped} skipped");
             if stopped {
                 println!("Test suite stopped before its end");
-                2
+                SUITE_CUT_SHORT
             } else if failed > 0 {
-                1
+                TEST_FAILED
             } else {
                 0
             }
         }
         SuiteReport::NotRun => {
             println!("Test suite did not run to its end");
-            2
+            SUITE_CUT_SHORT
         }
     }
 }

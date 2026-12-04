@@ -6,20 +6,61 @@ use crate::{
 };
 
 use super::{
+    Interruption,
     bridge::PluginMethodCallGate,
     line_waiter::WaitError,
     messages::{PluginInternalRequest, PluginMethodMessage, PluginRequest, PluginResponse},
     shell::Shell,
 };
-use mlua::{Function, HookTriggers, IntoLuaMulti, Lua, Table, Thread, Value};
+use mlua::{Debug, Function, HookTriggers, IntoLuaMulti, Lua, Table, Thread, Value};
 use regex::Regex;
-use std::{rc::Rc, sync::Arc};
+use std::{ffi::OsStr, path::Path, rc::Rc, sync::Arc};
 
 /// Why the coroutine must stop now, checked between Lua instructions.
-pub type Interrupt = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type Interrupt = Arc<dyn Fn() -> Option<Interruption> + Send + Sync>;
 
 /// How often a test suite's `sys.sleep_ms` checks whether it was stopped.
 const SLEEP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The name of the `suite.lua` chunk; no plugin file can have it.
+const RUNNER_CHUNK: &str = "=scope test runner";
+
+/// How many Lua instructions a suite runs between two interrupt checks.
+const HOOK_PERIOD: u32 = 10_000;
+
+/// Checks `interrupt` every `period` instructions of the suite's coroutine,
+/// and at every instruction while an interruption is pending.
+fn set_suite_hook(thread: &Thread, interrupt: Interrupt, period: u32) {
+    thread.set_hook(
+        HookTriggers::new().every_nth_instruction(period),
+        move |lua, debug| {
+            let why = interrupt();
+            let next = if why.is_some() { 1 } else { HOOK_PERIOD };
+            if next != period {
+                set_suite_hook(&lua.current_thread(), interrupt.clone(), next);
+            }
+
+            match why {
+                Some(why) if why.stops_the_runner() || !in_runner(&debug) => {
+                    Err(mlua::Error::external(why.to_string()))
+                }
+                _ => Ok(()),
+            }
+        },
+    );
+}
+
+/// Whether the hook broke into scope's test runner, in `suite.lua` or in the
+/// bundled `scope.lua`, rather than into the plugin's own code.
+fn in_runner(debug: &Debug) -> bool {
+    let Some(source) = debug.source().source else {
+        return false;
+    };
+    source == RUNNER_CHUNK
+        || source
+            .strip_prefix('@')
+            .is_some_and(|path| Path::new(path).file_name() == Some(OsStr::new("scope.lua")))
+}
 
 /// How the coroutine running a method call enters the plugin.
 #[derive(Clone)]
@@ -113,26 +154,15 @@ impl PluginMethodCall {
             return Ok(());
         }
 
-        let thread_code = match entry {
-            Entry::Args => format!(include_str!("thread.lua"), self.fn_name),
-            Entry::Unpack => format!(include_str!("unpack.lua"), self.fn_name),
-            Entry::TestSuite(_) => include_str!("suite.lua").to_string(),
+        let chunk = match entry {
+            Entry::Args => lua.load(format!(include_str!("thread.lua"), self.fn_name)),
+            Entry::Unpack => lua.load(format!(include_str!("unpack.lua"), self.fn_name)),
+            Entry::TestSuite(_) => lua.load(include_str!("suite.lua")).set_name(RUNNER_CHUNK),
         };
-        let thread: Thread = lua
-            .load(thread_code)
-            .eval_async()
-            .await
-            .map_err(|err| err.to_string())?;
+        let thread: Thread = chunk.eval_async().await.map_err(|err| err.to_string())?;
 
         if let Entry::TestSuite(interrupt) = &entry {
-            let interrupt = interrupt.clone();
-            thread.set_hook(
-                HookTriggers::new().every_nth_instruction(10_000),
-                move |_, _| match interrupt() {
-                    Some(reason) => Err(mlua::Error::external(reason)),
-                    None => Ok(()),
-                },
-            );
+            set_suite_hook(&thread, interrupt.clone(), HOOK_PERIOD);
         }
 
         let Some(mut table) = self.call_fn_inner(lua, &thread, initial_args).await? else {
@@ -210,8 +240,8 @@ impl PluginMethodCall {
 
                 let wake_at = tokio::time::Instant::now() + time;
                 loop {
-                    if let Some(reason) = interrupt() {
-                        return PluginResponse::Raise(reason);
+                    if let Some(why) = interrupt() {
+                        return PluginResponse::Raise(why.to_string());
                     }
                     let now = tokio::time::Instant::now();
                     if now >= wake_at {

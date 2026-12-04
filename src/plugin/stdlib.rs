@@ -680,12 +680,12 @@ mod tests {
     }
 
     #[test]
-    fn stopping_a_suite_skips_the_tests_left_and_still_tears_it_down() {
+    fn stopping_a_suite_skips_the_test_it_interrupts_and_the_tests_left() {
         run(r#"
             local plugin = load_plugin([[
                 local M = {}
                 function M.test_one() end
-                function M.test_two() error("stopped mid-test") end
+                function M.test_two() error("the suite was stopped by !test stop", 0) end
                 function M.test_three() RAN_THREE = true end
                 function M.teardown_test() end
                 function M.teardown_suite(results) RESULTS = results end
@@ -694,13 +694,66 @@ mod tests {
 
             local out = drive(scope.test._run_suite, {
                 [":test.result"] = function(req) return { stopping = req[2] == 2 } end,
-            }, plugin, { "test_one", "test_two", "test_three" })
+            }, plugin, { "test_one", "test_two", "test_three" }, "the suite was stopped by !test stop")
 
+            local sent = {}
+            for _, req in ipairs(out.requests) do
+                table.insert(sent, req[2] .. " " .. req[3])
+            end
+            expect_eq(sent, { "1 pass", "2 skip", "3 skip" })
             expect_eq(RAN_THREE, nil)
             expect_eq({ RESULTS.ok, RESULTS.fail, RESULTS.skip }, { 1, 0, 2 })
-            expect_eq(RESULTS.tests[2].message, "stopped by !test stop")
+            expect_eq(RESULTS.tests[2].message, "the suite was stopped by !test stop")
             expect_eq(RESULTS.tests[3].message, "not run: the suite was stopped")
             expect_eq(out.logs[#out.logs], "warning: the suite was stopped by !test stop")
+        "#);
+    }
+
+    #[test]
+    fn a_test_that_fails_on_its_own_while_the_suite_stops_stays_failed() {
+        run(r#"
+            local plugin = load_plugin([[
+                local M = {}
+                function M.test_one() end
+                function M.test_two() error("boom", 0) end
+                function M.test_three() end
+                function M.teardown_test() end
+                function M.teardown_suite(results) RESULTS = results end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {
+                [":test.result"] = function(req) return { stopping = req[2] == 2 } end,
+            }, plugin, { "test_one", "test_two", "test_three" }, "the suite was stopped by !test stop")
+
+            local sent = {}
+            for _, req in ipairs(out.requests) do
+                table.insert(sent, req[2] .. " " .. req[3])
+            end
+            expect_eq(sent, { "1 pass", "2 fail", "3 skip" })
+            expect_eq({ RESULTS.ok, RESULTS.fail, RESULTS.skip }, { 1, 1, 1 })
+        "#);
+    }
+
+    #[test]
+    fn a_test_timeout_that_is_not_whole_runs_no_test_and_still_tears_the_suite_down() {
+        run(r#"
+            local plugin = load_plugin([[
+                local M = { config = { test_timeout = 1.5 } }
+                function M.test_one() RAN = true end
+                function M.test_two() RAN = true end
+                function M.teardown_suite(results) RESULTS = results end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {}, plugin, { "test_one", "test_two" })
+
+            expect_eq(RAN, nil)
+            expect_eq(out.reports, { "1 fail", "2 fail" })
+            expect_eq({ RESULTS.ok, RESULTS.fail, RESULTS.skip }, { 0, 2, 0 })
+            expect_eq(out.logs, {
+                "error: config.test_timeout must be a whole number of milliseconds, so no test ran",
+            })
         "#);
     }
 

@@ -1605,7 +1605,7 @@ fn a_test_run_from_the_command_line_exits_with_the_suite_result() {
     );
 
     let (code, stdout) = run_ci_suite(&CI_SUITE.replace("MAYBE", "false"), "ci");
-    assert_eq!(code, Some(1), "{stdout}");
+    assert_eq!(code, Some(3), "{stdout}");
     assert!(
         stdout.contains("Test suite: 1 passed, 1 failed, 0 skipped"),
         "{stdout}"
@@ -1613,9 +1613,9 @@ fn a_test_run_from_the_command_line_exits_with_the_suite_result() {
 }
 
 #[test]
-fn a_test_run_that_cannot_start_exits_with_2() {
+fn a_test_run_that_cannot_start_exits_with_4() {
     let (code, stdout) = run_ci_suite(CI_SUITE, "nope");
-    assert_eq!(code, Some(2), "{stdout}");
+    assert_eq!(code, Some(4), "{stdout}");
     assert!(
         stdout.contains("No loaded plugin has a test \"nope\""),
         "{stdout}"
