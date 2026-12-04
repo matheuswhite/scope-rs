@@ -22,19 +22,23 @@ use graphics::graphics_task::{GraphicsConnections, GraphicsTask};
 use graphics::screen::HexFormat;
 use graphics::theme::{self, Theme};
 use infra::config::{Autosave, Config};
-use infra::logger::Logger;
+use infra::logger::{LogLevel, Logger};
 use infra::mpmc::Channel;
 use infra::session;
+use infra::task::Shared;
 use inputs::inputs_task::{InputsConnections, InputsTask};
 use inputs::keymap::Keymap;
+use interfaces::InterfaceShared;
 use interfaces::serial_if::{SerialConnections, SerialSetup};
 use list::list_serial_ports;
-use plugin::engine::{PluginEngine, PluginEngineConnections};
+use plugin::PluginInterrupt;
+use plugin::engine::{PluginEngine, PluginEngineCommand, PluginEngineConnections, SuiteReport};
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Sender, channel};
+use std::time::{Duration, Instant};
 
 // Deep enough that a session rarely reaches the point where the lines being
 // read are themselves the ones being evicted, which is the one thing a frozen
@@ -76,6 +80,16 @@ struct Cli {
     /// Ctrl+K then Ctrl+Q, or the !exit command.
     #[clap(long)]
     headless: bool,
+    /// Load a Lua plugin at start-up, as `!plugin load` does. Repeat it to load
+    /// several.
+    #[clap(long = "plugin", value_name = "FILE", value_hint = ValueHint::FilePath)]
+    plugins: Vec<PathBuf>,
+    /// Run a test suite at start-up, as `!test` does (e.g. `--test modem` or
+    /// `--test "modem cops"`), then quit. The exit code is 0 when no test
+    /// failed, 3 when one did, and 4 when the suite did not run to its end; 1
+    /// is a failed start-up and 2 a wrong argument, as without `--test`.
+    #[clap(long, value_name = "SUITE")]
+    test: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -161,13 +175,15 @@ struct AppSettings {
     keymap: Keymap,
     autosave: Autosave,
     hex_format: HexFormat,
+    plugins: Vec<PathBuf>,
+    test: Option<Vec<String>>,
 }
 
 fn app_serial(
     settings: AppSettings,
     port: Option<String>,
     baudrate: Option<u32>,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     let AppSettings {
         capacity,
         tag_file,
@@ -177,6 +193,8 @@ fn app_serial(
         keymap,
         autosave,
         hex_format,
+        plugins,
+        test,
     } = settings;
     let tag_list = TagList::new(tag_file.clone()).map_err(|err| {
         format!(
@@ -221,6 +239,7 @@ fn app_serial(
         latency,
         headless,
     );
+    let plugin_interrupt = Arc::new(PluginInterrupt::default());
     let inputs_connections = InputsConnections::new(
         logger.clone().with_source("inputs".to_string()),
         tx_channel.clone().new_producer(),
@@ -232,6 +251,8 @@ fn app_serial(
         headless,
         keymap,
         autosave.commands,
+        plugin_interrupt.clone(),
+        test.is_some(),
     );
 
     let serial_if = InterfaceTask::spawn_serial_interface(
@@ -251,8 +272,12 @@ fn app_serial(
         latency,
         InterfaceType::Serial,
         serial_if_cmd_sender,
+        graphics_cmd_sender.clone(),
+        plugin::engine::plugins_dir(),
+        plugin_interrupt,
     );
 
+    let inputs_quit = inputs_cmd_sender.clone();
     let inputs_task = InputsTask::spawn_inputs_task(
         inputs_connections,
         inputs_cmd_sender,
@@ -302,10 +327,20 @@ fn app_serial(
             graphics_cmd_receiver,
         )
     };
+    let start_up = plugin_engine_cmd_sender.clone();
     let plugin_engine = PluginEngine::spawn_plugin_engine(
         plugin_engine_connections,
         plugin_engine_cmd_sender,
         plugin_engine_cmd_receiver,
+    );
+
+    let run = start_up_run(
+        &plugins,
+        test,
+        &start_up,
+        &serial_if.shared_ref(),
+        &inputs_quit,
+        &logger,
     );
 
     serial_if.join();
@@ -313,10 +348,87 @@ fn app_serial(
     display.join();
     plugin_engine.join();
 
-    Ok(())
+    Ok(finish_run(run))
 }
 
-fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
+/// The exit codes of a `--test` run, apart from those of a failed start-up (1)
+/// and of a wrong argument (2).
+const TEST_FAILED: i32 = 3;
+const SUITE_CUT_SHORT: i32 = 4;
+
+/// How long a `--test` run waits for the interface to connect before it starts
+/// the suite anyway (its calls to the device then fail with "disconnected").
+const TEST_CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// Loads the `--plugin` files and, with `--test`, runs the suite to its end
+/// and then quits the app. Returns how the suite ended.
+fn start_up_run(
+    plugins: &[PathBuf],
+    test: Option<Vec<String>>,
+    engine: &Sender<PluginEngineCommand>,
+    interface: &Shared<InterfaceShared>,
+    inputs_quit: &Sender<()>,
+    logger: &Logger,
+) -> Option<SuiteReport> {
+    for plugin in plugins {
+        let _ = engine.send(PluginEngineCommand::LoadPlugin {
+            filepath: plugin.to_string_lossy().into_owned(),
+        });
+    }
+
+    let args = test?;
+
+    let deadline = Instant::now() + TEST_CONNECT_WAIT;
+    while interfaces::is_trying_to_connect(interface) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (report, outcome) = channel();
+    let _ = engine.send(PluginEngineCommand::RunTests {
+        args,
+        report: Some(report),
+    });
+    let outcome = outcome.recv().unwrap_or(SuiteReport::NotRun);
+    if let SuiteReport::NotRun = outcome {
+        error!(logger, "The test suite did not run to its end");
+    }
+
+    let _ = inputs_quit.send(());
+    Some(outcome)
+}
+
+/// Prints how a `--test` run ended, once the TUI is gone, and returns its exit
+/// code.
+fn finish_run(run: Option<SuiteReport>) -> i32 {
+    let Some(outcome) = run else {
+        return 0;
+    };
+
+    match outcome {
+        SuiteReport::Finished {
+            passed,
+            failed,
+            skipped,
+            stopped,
+        } => {
+            println!("Test suite: {passed} passed, {failed} failed, {skipped} skipped");
+            if stopped {
+                println!("Test suite stopped before its end");
+                SUITE_CUT_SHORT
+            } else if failed > 0 {
+                TEST_FAILED
+            } else {
+                0
+            }
+        }
+        SuiteReport::NotRun => {
+            println!("Test suite did not run to its end");
+            SUITE_CUT_SHORT
+        }
+    }
+}
+
+fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<i32, String> {
     let AppSettings {
         capacity,
         tag_file,
@@ -326,6 +438,8 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
         keymap,
         autosave,
         hex_format,
+        plugins,
+        test,
     } = settings;
     let tag_list = TagList::new(tag_file.clone()).map_err(|err| {
         format!(
@@ -364,6 +478,7 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
         latency,
         headless,
     );
+    let plugin_interrupt = Arc::new(PluginInterrupt::default());
     let inputs_connections = InputsConnections::new(
         logger.clone().with_source("inputs".to_string()),
         tx_channel.clone().new_producer(),
@@ -375,6 +490,8 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
         headless,
         keymap,
         autosave.commands,
+        plugin_interrupt.clone(),
+        test.is_some(),
     );
 
     let rtt_if = InterfaceTask::spawn_rtt_interface(
@@ -394,8 +511,12 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
         latency,
         InterfaceType::Rtt,
         rtt_if_cmd_sender,
+        graphics_cmd_sender.clone(),
+        plugin::engine::plugins_dir(),
+        plugin_interrupt,
     );
 
+    let inputs_quit = inputs_cmd_sender.clone();
     let inputs_task = InputsTask::spawn_inputs_task(
         inputs_connections,
         inputs_cmd_sender,
@@ -443,10 +564,20 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
             graphics_cmd_receiver,
         )
     };
+    let start_up = plugin_engine_cmd_sender.clone();
     let plugin_engine = PluginEngine::spawn_plugin_engine(
         plugin_engine_connections,
         plugin_engine_cmd_sender,
         plugin_engine_cmd_receiver,
+    );
+
+    let run = start_up_run(
+        &plugins,
+        test,
+        &start_up,
+        &rtt_if.shared_ref(),
+        &inputs_quit,
+        &logger,
     );
 
     rtt_if.join();
@@ -454,7 +585,7 @@ fn app_rtt(settings: AppSettings, setup: RttSetup) -> Result<(), String> {
     display.join();
     plugin_engine.join();
 
-    Ok(())
+    Ok(finish_run(run))
 }
 
 /// Whether the icon-mode picker can run: it draws a TUI and reads keys, so it
@@ -578,18 +709,22 @@ fn main() -> Result<(), String> {
             keymap,
             autosave,
             hex_format,
+            plugins: cli.plugins,
+            test: cli
+                .test
+                .map(|suite| suite.split_whitespace().map(str::to_string).collect()),
         };
 
         match cli.command {
             Commands::Serial { port, baudrate } => match resolve_serial(port, baudrate)? {
                 Some((port, baudrate)) => app_serial(settings, port, baudrate),
                 // User quit the picker before connecting.
-                None => Ok(()),
+                None => Ok(0),
             },
             Commands::Ble { .. } => {
                 Err("Sorry! We're developing BLE interface and it's not available yet".to_string())
             }
-            Commands::List { verbose } => list_serial_ports(verbose),
+            Commands::List { verbose } => list_serial_ports(verbose).map(|_| 0),
             Commands::Rtt {
                 target,
                 channel_num,
@@ -608,7 +743,7 @@ fn main() -> Result<(), String> {
                 probe_speed: speed,
             })? {
                 Some(setup) => app_rtt(settings, setup),
-                None => Ok(()),
+                None => Ok(0),
             },
             // Handled right after `Cli::parse()`, before this closure, so a
             // completion script never depends on the config loading.
@@ -616,11 +751,17 @@ fn main() -> Result<(), String> {
         }
     })();
 
-    if let Err(err) = result {
-        eprintln!("[\x1b[31mERR\x1b[0m] {}", err);
-        exit(1);
-    }
+    let code = match result {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("[\x1b[31mERR\x1b[0m] {}", err);
+            exit(1);
+        }
+    };
 
     println!("See you later ^^");
+    if code != 0 {
+        exit(code);
+    }
     Ok(())
 }

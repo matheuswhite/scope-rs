@@ -8,7 +8,10 @@
 //! bundled standard library.
 //!
 //! ```toml
-//! plugins = ["analytics", "auto_test"]
+//! plugins = ["analytics", "modem"]
+//!
+//! [sources]
+//! modem = "/home/me/tests/modem.lua"
 //! ```
 //!
 //! This is program-managed state (not the user-owned `config.toml`), so a
@@ -18,6 +21,7 @@
 //! app; an explicit `!plugin install` surfaces it).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const MANIFEST_FILE: &str = "installed.toml";
@@ -28,6 +32,10 @@ pub struct Installed {
     /// Installed plugin names (without the `.lua` extension), in install order.
     #[serde(default)]
     plugins: Vec<String>,
+    /// The file each plugin was installed from, so that loading it at
+    /// start-up and reloading it pick up the user's edits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sources: BTreeMap<String, PathBuf>,
 }
 
 impl Installed {
@@ -67,9 +75,11 @@ impl Installed {
         self.plugins.iter().any(|p| p == name)
     }
 
-    /// Record `name` as installed. Returns `true` if it was newly added, or
-    /// `false` if it was already present (no duplicate is created).
-    pub fn add(&mut self, name: &str) -> bool {
+    /// Record `name` as installed from `source`. Returns `true` if it was
+    /// newly added, or `false` if it was already present (no duplicate is
+    /// created; the source is updated).
+    pub fn add(&mut self, name: &str, source: &Path) -> bool {
+        self.sources.insert(name.to_string(), source.to_path_buf());
         if self.contains(name) {
             return false;
         }
@@ -77,9 +87,15 @@ impl Installed {
         true
     }
 
+    /// The file `name` was installed from, when the manifest recorded it.
+    pub fn source(&self, name: &str) -> Option<&Path> {
+        self.sources.get(name).map(PathBuf::as_path)
+    }
+
     /// Remove `name` from the installed set. Returns `true` if it was present
     /// (and thus removed), or `false` if it wasn't installed.
     pub fn remove(&mut self, name: &str) -> bool {
+        self.sources.remove(name);
         let before = self.plugins.len();
         self.plugins.retain(|p| p != name);
         self.plugins.len() != before
@@ -133,38 +149,65 @@ mod tests {
         assert!(installed.names().is_empty());
     }
 
+    fn src(name: &str) -> PathBuf {
+        PathBuf::from(format!("/home/me/{name}.lua"))
+    }
+
     #[test]
     fn add_dedupes_and_reports_novelty() {
         let mut installed = Installed::default();
-        assert!(installed.add("analytics"));
-        assert!(!installed.add("analytics"));
-        assert!(installed.add("auto_test"));
-        assert_eq!(installed.names(), ["analytics", "auto_test"]);
+        assert!(installed.add("analytics", &src("analytics")));
+        assert!(!installed.add("analytics", &src("analytics")));
+        assert!(installed.add("modem", &src("modem")));
+        assert_eq!(installed.names(), ["analytics", "modem"]);
     }
 
     #[test]
     fn remove_reports_presence_and_deletes() {
         let mut installed = Installed::default();
-        installed.add("analytics");
-        installed.add("auto_test");
+        installed.add("analytics", &src("analytics"));
+        installed.add("modem", &src("modem"));
         assert!(installed.remove("analytics"));
         assert!(!installed.remove("analytics")); // already gone
         assert!(!installed.remove("never_there"));
-        assert_eq!(installed.names(), ["auto_test"]);
+        assert_eq!(installed.names(), ["modem"]);
+        assert_eq!(installed.source("analytics"), None);
     }
 
     #[test]
     fn save_then_load_round_trips() {
         let tmp = TempDir::new("roundtrip");
         let mut installed = Installed::default();
-        installed.add("analytics");
-        installed.add("auto_test");
+        installed.add("analytics", &src("analytics"));
+        installed.add("modem", &src("modem"));
         installed.save(tmp.path()).unwrap();
 
         let reloaded = Installed::load(tmp.path()).unwrap();
-        assert_eq!(reloaded.names(), ["analytics", "auto_test"]);
+        assert_eq!(reloaded.names(), ["analytics", "modem"]);
         assert!(reloaded.contains("analytics"));
         assert!(!reloaded.contains("nope"));
+        assert_eq!(reloaded.source("modem"), Some(src("modem").as_path()));
+    }
+
+    #[test]
+    fn reinstalling_from_another_file_updates_the_source() {
+        let mut installed = Installed::default();
+        installed.add("modem", &src("modem"));
+        installed.add("modem", &src("suites/modem"));
+        assert_eq!(
+            installed.source("modem"),
+            Some(src("suites/modem").as_path())
+        );
+    }
+
+    #[test]
+    fn a_manifest_without_sources_still_loads() {
+        let tmp = TempDir::new("no-sources");
+        std::fs::write(Installed::path(tmp.path()), "plugins = [\"analytics\"]\n").unwrap();
+
+        let installed = Installed::load(tmp.path()).unwrap();
+        assert_eq!(installed.names(), ["analytics"]);
+        assert_eq!(installed.source("analytics"), None);
     }
 
     #[test]
@@ -172,7 +215,7 @@ mod tests {
         let tmp = TempDir::new("mkdir");
         let nested = tmp.path().join("a").join("b");
         let mut installed = Installed::default();
-        installed.add("analytics");
+        installed.add("analytics", &src("analytics"));
         installed.save(&nested).unwrap();
         assert_eq!(Installed::load(&nested).unwrap().names(), ["analytics"]);
     }

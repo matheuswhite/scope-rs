@@ -18,7 +18,7 @@ use crate::{
         task::Task,
     },
     interfaces::serial_if::{SerialCommand, SerialSetup},
-    plugin::engine::PluginEngineCommand,
+    plugin::{PluginInterrupt, engine::PluginEngineCommand},
     success, warning,
 };
 use chrono::Local;
@@ -32,8 +32,10 @@ use std::num::ParseIntError;
 use std::ops::Range;
 use std::sync::{
     Arc, RwLock,
-    mpsc::{Receiver, Sender, channel},
+    atomic::Ordering,
+    mpsc::{Receiver, RecvTimeoutError, Sender, channel},
 };
+use std::time::Duration;
 
 pub type InputsTask = Task<InputsShared, ()>;
 
@@ -79,6 +81,11 @@ pub struct InputsConnections {
     graphics_cmd_sender: Sender<GraphicsCommand>,
     interface_cmd_sender: Sender<InterfaceCommand>,
     plugin_engine_cmd_sender: Sender<PluginEngineCommand>,
+    /// Breaks into a plugin's Lua code, which the plugin engine cannot do
+    /// while that code never yields.
+    plugin_interrupt: Arc<PluginInterrupt>,
+    /// Keep the app running when every input source ended, until told to quit.
+    stay_after_input_ends: bool,
     hints: Vec<&'static str>,
     history: AnyHistory,
     rx_channel: Producer<Arc<TimedBytes>>,
@@ -1433,6 +1440,20 @@ impl InputsTask {
                             });
                 }
             }
+            "test" => {
+                if command_line_split[1..] == ["stop"] {
+                    private
+                        .plugin_interrupt
+                        .stop_suite
+                        .store(true, Ordering::Relaxed);
+                }
+                let _ = private
+                    .plugin_engine_cmd_sender
+                    .send(PluginEngineCommand::RunTests {
+                        args: command_line_split[1..].to_vec(),
+                        report: None,
+                    });
+            }
             "plugin" => {
                 let Some(subcommand) = command_line_split.get(1).map(String::as_str) else {
                     error!(
@@ -1646,7 +1667,7 @@ impl InputsTask {
     pub fn task(
         shared: Arc<RwLock<InputsShared>>,
         mut private: InputsConnections,
-        _inputs_cmd_receiver: Receiver<()>,
+        quit: Receiver<()>,
     ) {
         {
             let mut sw = shared.write().expect("Cannot get input lock for write");
@@ -1663,10 +1684,23 @@ impl InputsTask {
         // `spawn_input_sources`.
         let evt_receiver = Self::spawn_input_sources(private.tx.clone());
 
-        // `recv` returns `Err` once every input source ended (e.g. stdin hit EOF
-        // with no keyboard attached), which ends the loop and shuts the app down
-        // as if the user had quit.
-        while let Ok(evt) = evt_receiver.recv() {
+        // Every input source ending (stdin at EOF, no keyboard) quits the app,
+        // except in a `--test` run, which waits for its suite.
+        loop {
+            if quit.try_recv().is_ok() {
+                break;
+            }
+            let evt = match evt_receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(evt) => evt,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if private.stay_after_input_ends {
+                        let _ = quit.recv();
+                    }
+                    break;
+                }
+            };
+
             match evt {
                 event::Event::FocusGained => {}
                 event::Event::FocusLost => {}
@@ -1693,12 +1727,24 @@ impl InputsTask {
                             .send(GraphicsCommand::ScrollRight);
                     }
                     event::MouseEventKind::ScrollDown => {
+                        let point = ScreenPosition {
+                            x: mouse_evt.column,
+                            y: mouse_evt.row,
+                        };
+
                         let _ = private
                             .graphics_cmd_sender
-                            .send(GraphicsCommand::ScrollDown);
+                            .send(GraphicsCommand::ScrollDown(point));
                     }
                     event::MouseEventKind::ScrollUp => {
-                        let _ = private.graphics_cmd_sender.send(GraphicsCommand::ScrollUp);
+                        let point = ScreenPosition {
+                            x: mouse_evt.column,
+                            y: mouse_evt.row,
+                        };
+
+                        let _ = private
+                            .graphics_cmd_sender
+                            .send(GraphicsCommand::ScrollUp(point));
                     }
                     event::MouseEventKind::Down(MouseButton::Left) => {
                         let point = ScreenPosition {
@@ -1744,6 +1790,10 @@ impl InputsTask {
 
         // Reached on an explicit quit (`LoopStatus::Break`) or when every input
         // source is exhausted: broadcast shutdown to the other tasks.
+        private
+            .plugin_interrupt
+            .exiting
+            .store(true, Ordering::Relaxed);
         let _ = private
             .plugin_engine_cmd_sender
             .send(PluginEngineCommand::Exit);
@@ -2029,6 +2079,8 @@ impl InputsConnections {
         headless: bool,
         keymap: Keymap,
         save_history: bool,
+        plugin_interrupt: Arc<PluginInterrupt>,
+        stay_after_input_ends: bool,
     ) -> Self {
         // With `save_commands = false` the history never touches the disk —
         // not even to load the entries of earlier runs.
@@ -2053,6 +2105,8 @@ impl InputsConnections {
             graphics_cmd_sender,
             interface_cmd_sender,
             plugin_engine_cmd_sender,
+            plugin_interrupt,
+            stay_after_input_ends,
             hints: vec![
                 "Type @ to place a tag",
                 "Type $ to start a hex sequence",

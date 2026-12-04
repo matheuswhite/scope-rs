@@ -166,6 +166,7 @@ impl RttInterface {
         let mut rtt = None;
         let mut now = Instant::now();
         let mut transfer: Option<FileTransfer> = None;
+        let mut unsent_warned = false;
 
         'task_loop: loop {
             if let Ok(InterfaceCommand::Rtt(cmd)) = cmd_receiver.try_recv() {
@@ -269,6 +270,7 @@ impl RttInterface {
 
                 match mode {
                     RttMode::DoNotConnect => {
+                        Self::discard_unsent(&tx, &logger, &mut unsent_warned);
                         Self::wait(latency);
                         continue 'task_loop;
                     }
@@ -290,14 +292,17 @@ impl RttInterface {
             }
 
             let Some(mut session_obj) = session.take() else {
+                Self::discard_unsent(&tx, &logger, &mut unsent_warned);
                 Self::wait(latency);
                 continue 'task_loop;
             };
 
             let Some(mut rtt_if) = rtt.take() else {
+                Self::discard_unsent(&tx, &logger, &mut unsent_warned);
                 Self::wait(latency);
                 continue 'task_loop;
             };
+            unsent_warned = false;
 
             let channel = {
                 let sr = shared
@@ -446,6 +451,20 @@ impl RttInterface {
             if !received_data && !sent_file_bytes {
                 Self::wait(latency);
             }
+        }
+    }
+
+    /// Drops what was sent while the target is not attached: queued, it would
+    /// go out on the next attach, long after it was meant to.
+    fn discard_unsent(tx: &Consumer<Arc<TimedBytes>>, logger: &Logger, warned: &mut bool) {
+        // Once per disconnection: a plugin polling an unplugged device would
+        // otherwise add a warning to the history on every poll.
+        if tx.discard() > 0 && !*warned {
+            *warned = true;
+            warning!(
+                logger,
+                "Not connected: messages are dropped, not sent, until the target connects"
+            );
         }
     }
 

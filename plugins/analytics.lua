@@ -1,4 +1,5 @@
 local serial = require("scope").serial
+local fmt = require("scope").fmt
 local log = require("scope").log
 local re = require("scope").re
 local shell = require("shell")
@@ -9,7 +10,6 @@ local M = {
     at = 0,
     at_plus = 0,
     number = 0,
-    shell = nil,
     f = nil
 }
 
@@ -18,9 +18,8 @@ local function save()
 end
 
 function M.on_load()
-    M.shell = shell.new()
-
-    M.shell:run("echo Hello")
+    local stdout = shell.run("echo Hello")
+    log.info(stdout)
 
     M.f = io.open('analytics.txt', 'w')
 
@@ -35,13 +34,13 @@ end
 
 function M.on_serial_recv_line(msg)
     M.recv = M.recv + 1
-    serial.send("Hello," .. msg)
+    serial.send("Hello," .. fmt.to_str(msg))
 
     save()
 end
 
 function M.on_serial_send(msg)
-    M.send = M.recv + 1
+    M.send = M.send + 1
 
     re.matches(msg,
         "AT.*", function(msg)

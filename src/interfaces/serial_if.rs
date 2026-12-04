@@ -121,6 +121,20 @@ impl SerialInterface {
     /// while a device is unplugged would waste CPU and churn sysfs on Linux.
     const RECONNECT_INTERVAL_MS: u64 = 500;
 
+    /// Drops what was sent while the port is not connected: queued, it would
+    /// go out on the next connection, long after it was meant to.
+    fn discard_unsent(tx: &Consumer<Arc<TimedBytes>>, logger: &Logger, warned: &mut bool) {
+        // Once per disconnection: a plugin polling an unplugged device would
+        // otherwise add a warning to the history on every poll.
+        if tx.discard() > 0 && !*warned {
+            *warned = true;
+            warning!(
+                logger,
+                "Not connected: messages are dropped, not sent, until the port connects"
+            );
+        }
+    }
+
     fn set_mode(shared: Arc<RwLock<InterfaceShared>>, mode: Option<SerialMode>) {
         let Some(mode) = mode else {
             return;
@@ -167,6 +181,7 @@ impl SerialInterface {
         // Last open failure reported, so the 500ms reconnect loop logs each
         // distinct error once instead of every attempt (issue #243).
         let mut last_open_error: Option<String> = None;
+        let mut unsent_warned = false;
 
         'task_loop: loop {
             if let Ok(InterfaceCommand::Serial(cmd)) = cmd_receiver.try_recv() {
@@ -233,6 +248,7 @@ impl SerialInterface {
 
             match mode {
                 SerialMode::DoNotConnect => {
+                    Self::discard_unsent(&tx, &logger, &mut unsent_warned);
                     Self::wait(latency);
                     continue 'task_loop;
                 }
@@ -256,6 +272,7 @@ impl SerialInterface {
                         );
                         Self::set_mode(shared.clone(), new_mode);
                     } else {
+                        Self::discard_unsent(&tx, &logger, &mut unsent_warned);
                         Self::wait(latency);
                         continue 'task_loop;
                     }
@@ -268,9 +285,11 @@ impl SerialInterface {
             }
 
             let Some(mut ser) = serial.take() else {
+                Self::discard_unsent(&tx, &logger, &mut unsent_warned);
                 Self::wait(latency);
                 continue 'task_loop;
             };
+            unsent_warned = false;
 
             if let Ok(data_to_send) = tx.try_recv()
                 && ser.write_all(data_to_send.message.as_slice()).is_err()
