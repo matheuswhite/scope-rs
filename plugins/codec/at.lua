@@ -390,14 +390,22 @@ local function decode_response(lines, cmd)
     if cmd ~= nil then
         name, spec = command_spec(cmd)
     else
+        local names = {}
         for _, line in ipairs(lines) do
-            name = split_line(line_text(line))
-            if name ~= nil then
-                break
+            local id = split_line(line_text(line))
+            if id ~= nil and names[id] == nil then
+                names[id] = true
+                table.insert(names, "+" .. id)
+                name = name or id
             end
         end
         if name == nil then
-            return nil, "no AT response in the lines"
+            return nil, "no +NAME: line in the response; pass the command sent as cmd to decode"
+                .. " a response without a prefix (e.g. AT+CIMI)"
+        end
+        if #names > 1 then
+            return nil, "the response mixes " .. table.concat(names, " and ")
+                .. " lines (an unsolicited one?); pass the command sent as cmd"
         end
         spec = DEFINED[name] or COMMANDS[name]
     end
@@ -448,6 +456,12 @@ end
 --- `cid`). `cmd`, the command sent, is needed for lines without a "+NAME:"
 --- prefix. Returns nil and the reason when the response is not valid.
 function at.decode(lines, cmd)
+    if lines == nil then
+        local failure = cmd ~= nil and command_spec(tostring(cmd)) == nil
+            and (" (send_and_wait failed: " .. tostring(cmd) .. ")") or ""
+        error("at.decode: there is no response to decode" .. failure, 2)
+    end
+
     if cmd ~= nil and (type(cmd) ~= "string" or command_spec(cmd) == nil) then
         error("at.decode: cmd must be the AT command sent (e.g. \"AT+CIMI\"), not " .. tostring(cmd), 2)
     end

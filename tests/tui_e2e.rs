@@ -92,6 +92,8 @@ struct StartOpts<'a> {
     /// Use to seed a malformed manifest; the plugin `.lua` files (if any) still
     /// come from `installed_plugins`.
     raw_manifest: Option<&'a str>,
+    /// Open this port instead of the virtual serial port.
+    port: Option<&'a str>,
 }
 
 impl Tui {
@@ -117,6 +119,7 @@ impl Tui {
             headless,
             installed_plugins,
             raw_manifest,
+            port,
         } = opts;
 
         let serial = VirtualSerial::new();
@@ -187,7 +190,7 @@ impl Tui {
             cmd.arg("--headless"); // global flag, before the subcommand
         }
         cmd.arg("serial");
-        cmd.arg(serial.path.to_str().unwrap());
+        cmd.arg(port.unwrap_or(serial.path.to_str().unwrap()));
         cmd.arg("115200");
         cmd.cwd(tmp.path()); // session log + .scope_history land here, cleaned with tmp
         cmd.env("TERM", "xterm-256color");
@@ -453,20 +456,16 @@ impl Tui {
         self.wait_for("115200bps", READY);
     }
 
-    /// [`Self::wait_until_ready`], plus — for tests that count the lines in the
-    /// scrollback — the start-up logs having landed. On Linux the PTY-backed
-    /// port connects and logs `Connected at "…"` asynchronously, typically just
-    /// after the first render: i.e. in the middle of whatever burst a test types
-    /// right after `wait_until_ready`. A test that fills a `capacity = 100`
-    /// history and then expects exactly its own 100 lines would find one of
-    /// them evicted by that log, and the history shifted by a line — which is
-    /// how both #218 tests flaked on the Ubuntu runner (L035 instead of L034 at
-    /// the top of a page, 98 search hits instead of 99). On macOS the port
-    /// never connects (see `wait_until_ready`), so there is nothing to wait for.
-    fn wait_until_settled(&self) {
+    /// [`Self::wait_until_ready`], plus the start-up logs in the scrollback,
+    /// for tests that count its lines: `Connected at` on Linux, and on macOS,
+    /// where the port never connects, the "Not connected" of a typed line.
+    fn wait_until_settled(&mut self) {
         self.wait_until_ready();
         if cfg!(target_os = "linux") {
             self.wait_for("Connected at", READY);
+        } else {
+            self.send_line("settle");
+            self.wait_for("Not connected: messages are dropped", READY);
         }
     }
 
@@ -1351,7 +1350,7 @@ fn plugin_install_failure_does_not_persist() {
     tui.type_text(&format!("!plugin install {}", ghost.to_str().unwrap()));
     tui.press_enter();
 
-    tui.wait_for("doesn't exist", SETTLE);
+    tui.wait_for("ghost_plugin.lua\" not found", SETTLE);
 
     let recorded =
         std::fs::read_to_string(tui.plugins_dir().join("installed.toml")).unwrap_or_default();
@@ -1500,5 +1499,129 @@ fn uninstall_never_deletes_bundled_stdlib() {
     assert!(
         manifest.contains("realplug"),
         "a legitimately-installed plugin must stay installed.\n{manifest}"
+    );
+}
+
+#[test]
+fn a_message_sent_while_disconnected_is_dropped_with_one_warning() {
+    let mut tui = Tui::start_with(StartOpts {
+        port: Some("/nonexistent/scope-251-port"),
+        ..Default::default()
+    });
+    tui.wait_until_ready();
+
+    tui.send_line("AT+CFUN=0");
+    tui.wait_for(
+        "Not connected: messages are dropped",
+        Duration::from_secs(10),
+    );
+
+    let title = tui.title_row();
+    tui.send_line("AT+CFUN=1");
+    tui.wait_for_ingest(&title, SETTLE);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        tui.screen().matches("Not connected").count(),
+        1,
+        "{}",
+        tui.screen()
+    );
+}
+
+/// Runs `scope --headless --plugin <suite.lua> --test <args> serial` as a CI
+/// job would: no terminal at all, stdin empty and stdout a pipe. Returns the
+/// exit code and stdout.
+fn run_ci_suite(plugin: &str, test: &str) -> (Option<i32>, String) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let suite = tmp.path().join("ci.lua");
+    std::fs::write(&suite, plugin).expect("write suite");
+    let xdg = tmp.path().join("xdg");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_scope"));
+    cmd.args([
+        "--headless",
+        "--plugin",
+        suite.to_str().unwrap(),
+        "--test",
+        test,
+        "serial",
+    ])
+    .current_dir(tmp.path())
+    .env("HOME", tmp.path())
+    .env("XDG_CONFIG_HOME", &xdg)
+    .env("XDG_DATA_HOME", xdg.join("data"))
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    // A new session has no controlling terminal, so scope cannot fall back
+    // to /dev/tty for its keyboard, as on a CI runner.
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+
+    let child = cmd.spawn().expect("spawn scope");
+    let (done, output) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
+    });
+    let output = output
+        .recv_timeout(Duration::from_secs(30))
+        .expect("scope did not exit after its --test suite")
+        .expect("wait for scope");
+
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+const CI_SUITE: &str = r#"
+local test = require("scope").test
+local M = {}
+function M.test_pass() test.assert(true) end
+function M.test_maybe() test.assert(MAYBE) end
+return M
+"#;
+
+#[test]
+fn a_test_run_from_the_command_line_exits_with_the_suite_result() {
+    let (code, stdout) = run_ci_suite(&CI_SUITE.replace("MAYBE", "true"), "ci");
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("[ci:test] [2/2] maybe: pass"), "{stdout}");
+    assert!(
+        stdout.contains("Test suite: 2 passed, 0 failed, 0 skipped"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains('\x1b'),
+        "ANSI escapes in a pipe: {stdout:?}"
+    );
+
+    let (code, stdout) = run_ci_suite(&CI_SUITE.replace("MAYBE", "false"), "ci");
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(
+        stdout.contains("Test suite: 1 passed, 1 failed, 0 skipped"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_test_run_that_cannot_start_exits_with_2() {
+    let (code, stdout) = run_ci_suite(CI_SUITE, "nope");
+    assert_eq!(code, Some(2), "{stdout}");
+    assert!(
+        stdout.contains("No loaded plugin has a test \"nope\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Test suite did not run to its end"),
+        "{stdout}"
     );
 }

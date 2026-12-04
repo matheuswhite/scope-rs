@@ -18,7 +18,24 @@ use mlua::{Function, IntoLua, IntoLuaMulti, Lua, LuaOptions, Table, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Flags the other tasks set to break into Lua code that never yields, such
+/// as an endless loop in a test: the plugin engine itself is stuck in it then.
+#[derive(Default)]
+pub struct PluginInterrupt {
+    /// Scope is exiting: the running suite stops at once.
+    pub exiting: AtomicBool,
+    /// `!test stop`: the running suite stops, once.
+    pub stop_suite: AtomicBool,
+}
+
+pub const SUITE_STOPPED: &str = "the suite was stopped by !test stop";
+
+/// When the running test must end, and its `config.test_timeout` in ms.
+pub type TestDeadline = Arc<Mutex<Option<(Instant, u64)>>>;
 
 pub struct Plugin {
     name: Arc<String>,
@@ -27,6 +44,8 @@ pub struct Plugin {
     log_level: LogLevel,
     /// The method calls this instance started that have not finished yet.
     calls: HashSet<u64>,
+    interrupt: Arc<PluginInterrupt>,
+    deadline: TestDeadline,
     unload_mode: PluginUnloadMode,
     logger: Logger,
 }
@@ -43,13 +62,15 @@ impl Plugin {
     /// plugin's identity and re-read on reload. `load_filepath` is where the
     /// code is actually read from and whose directory comes first in Lua's
     /// `package.path` (so `require("scope")` resolves against the `scope.lua`
-    /// sitting next to it, not one in the working directory). They differ when the engine copies the plugin into
-    /// the known plugins directory before loading it.
+    /// sitting next to it, not one in the working directory). They differ when
+    /// the engine copies the plugin into the known plugins directory before
+    /// loading it.
     pub fn new(
         name: Arc<String>,
         source_filepath: PathBuf,
         load_filepath: PathBuf,
         logger: Logger,
+        interrupt: Arc<PluginInterrupt>,
     ) -> Result<Self, String> {
         let lua = Lua::new_with(mlua::StdLib::ALL_SAFE, LuaOptions::default())
             .map_err(|err| err.to_string())?;
@@ -68,11 +89,27 @@ impl Plugin {
                 )
                 .map_err(|err| err.to_string())?;
         }
-        let plugin_table: Table = lua.load(code).eval().map_err(|err| err.to_string())?;
-        lua.globals()
-            .set("M", plugin_table)
-            .map_err(|err| err.to_string())?;
-        lua.load(r#"require("scope")._init_config(M)"#)
+        let file = source_filepath
+            .file_name()
+            .map(|file| file.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{name}.lua"));
+        {
+            let returned: Value = lua
+                .load(code)
+                .set_name(format!("={file}"))
+                .eval()
+                .map_err(|err| err.to_string())?;
+            let Value::Table(plugin_table) = returned else {
+                return Err(format!(
+                    "{file}: the plugin must return its table (is \"return M\" missing at the end?)"
+                ));
+            };
+            lua.globals()
+                .set("M", plugin_table)
+                .map_err(|err| err.to_string())?;
+        }
+        lua.load(include_str!("plugin_setup.lua"))
+            .set_name("=scope")
             .exec()
             .map_err(|err| err.to_string())?;
 
@@ -81,6 +118,8 @@ impl Plugin {
             filepath: source_filepath,
             lua: Rc::new(lua),
             calls: HashSet::new(),
+            interrupt,
+            deadline: TestDeadline::default(),
             log_level: LogLevel::Info,
             unload_mode: PluginUnloadMode::None,
             logger,
@@ -146,8 +185,39 @@ impl Plugin {
         self.unload_mode = mode;
     }
 
-    pub fn filepath(self) -> PathBuf {
-        self.filepath
+    pub fn name(&self) -> Arc<String> {
+        self.name.clone()
+    }
+
+    /// The file the plugin was loaded from, which a reload copies again.
+    pub fn source(&self) -> &Path {
+        &self.filepath
+    }
+
+    /// Starts the running test's `config.test_timeout`, or clears it.
+    pub fn set_test_timeout(&self, timeout_ms: Option<u64>) {
+        *self.deadline.lock().unwrap() =
+            timeout_ms.map(|ms| (Instant::now() + Duration::from_millis(ms), ms));
+    }
+
+    /// The running test's timeout in ms, once its deadline has passed; it is
+    /// then cleared.
+    pub fn take_expired_test_timeout(&self, now: Instant) -> Option<u64> {
+        let mut deadline = self.deadline.lock().unwrap();
+        let (at, ms) = (*deadline)?;
+        if now < at {
+            return None;
+        }
+        *deadline = None;
+        Some(ms)
+    }
+
+    /// The keys of `M.config` scope does not know, sorted.
+    pub fn unknown_config_keys(&self) -> Vec<String> {
+        self.lua
+            .load(r#"return require("scope")._unknown_config_keys(M)"#)
+            .eval::<Vec<String>>()
+            .unwrap_or_default()
     }
 
     /// Whether the method call `method_id` was started by this instance and
@@ -188,7 +258,14 @@ impl Plugin {
         gate: &mut PluginEngineGate,
         tests: Vec<String>,
     ) -> Option<u64> {
-        self.spawn(gate, "test", tests, Entry::TestSuite)
+        let interrupt = self.interrupt.clone();
+        let deadline = self.deadline.clone();
+        self.spawn(
+            gate,
+            "test",
+            tests,
+            Entry::TestSuite(Arc::new(move || suite_interrupted(&interrupt, &deadline))),
+        )
     }
 
     fn spawn(
@@ -217,6 +294,24 @@ impl Plugin {
 
         Some(id)
     }
+}
+
+/// Why the running suite's Lua code must stop now, if it must.
+fn suite_interrupted(interrupt: &PluginInterrupt, deadline: &TestDeadline) -> Option<String> {
+    if interrupt.exiting.load(Ordering::Relaxed) {
+        return Some("scope is exiting".to_string());
+    }
+    if interrupt.stop_suite.swap(false, Ordering::Relaxed) {
+        return Some(SUITE_STOPPED.to_string());
+    }
+
+    let mut deadline = deadline.lock().unwrap();
+    let (at, ms) = (*deadline)?;
+    if Instant::now() < at {
+        return None;
+    }
+    *deadline = None;
+    Some(format!("the test ran past config.test_timeout ({ms} ms)"))
 }
 
 /// Received bytes handed to a receive hook: a list of bytes, or a Lua string
@@ -291,6 +386,7 @@ mod tests {
             file.clone(),
             file,
             Logger::new("test".to_string()).0,
+            Arc::default(),
         );
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -355,6 +451,7 @@ mod tests {
             file.clone(),
             file,
             Logger::new("test".to_string()).0,
+            Arc::default(),
         )
         .err()
         .unwrap();
@@ -393,6 +490,7 @@ mod tests {
             PathBuf::from("plugins/echo.lua"),
             PathBuf::from("plugins/echo.lua"),
             Logger::new("test".to_string()).0,
+            Arc::default(),
         );
     }
 }

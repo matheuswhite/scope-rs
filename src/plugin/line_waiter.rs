@@ -29,8 +29,13 @@ pub struct WaitSpec {
     /// Patterns removed from every received line before it is matched.
     pub strip: Vec<String>,
     /// The device's echo of what was sent: a line equal to one of these, or
-    /// ending with a space and one of these, is dropped.
+    /// ending with a space and one of these.
     pub echoes: Vec<Vec<u8>>,
+    /// Drop the echo line.
+    pub ignore_echo: bool,
+    /// Drop every line received before the echo, such as a late reply to an
+    /// earlier command.
+    pub sync_on_echo: bool,
     pub timeout: Option<Duration>,
 }
 
@@ -44,6 +49,8 @@ pub enum WaitError {
     Timeout,
     /// A line matched the error pattern.
     ErrorLine(Vec<u8>),
+    /// The interface is not connected, or the link dropped during the call.
+    Disconnected,
     /// The call was not made: an invalid pattern, or the wrong interface.
     Rejected(String),
 }
@@ -57,6 +64,7 @@ impl WaitError {
     pub fn message(&self) -> String {
         match self {
             WaitError::Timeout => "timeout".to_string(),
+            WaitError::Disconnected => "disconnected".to_string(),
             WaitError::ErrorLine(line) => String::from_utf8_lossy(line).into_owned(),
             WaitError::Rejected(reason) => reason.clone(),
         }
@@ -80,6 +88,11 @@ pub struct LineWaiter {
     ignore: Vec<Regex>,
     strip: Vec<Regex>,
     echoes: Vec<Vec<u8>>,
+    ignore_echo: bool,
+    /// Whether the echo was seen, or is not waited for.
+    synced: bool,
+    /// Lines dropped because they came before the echo.
+    before_echo: usize,
     timeout: Option<Duration>,
     deadline: Option<Instant>,
     lines: Vec<Vec<u8>>,
@@ -100,10 +113,7 @@ impl LineWaiter {
         let strip = spec
             .strip
             .iter()
-            .map(|pattern| {
-                Regex::new(&format!("(?-u){pattern}"))
-                    .map_err(|err| format!("invalid strip_msg pattern \"{pattern}\": {err}"))
-            })
+            .map(|pattern| compile(pattern, &format!("(?-u){pattern}"), "strip_msg"))
             .collect::<Result<_, _>>()?;
 
         Ok(Self {
@@ -111,7 +121,10 @@ impl LineWaiter {
             error,
             ignore,
             strip,
+            synced: !spec.sync_on_echo || spec.echoes.iter().all(|echo| echo.is_empty()),
+            before_echo: 0,
             echoes: spec.echoes.clone(),
+            ignore_echo: spec.ignore_echo,
             timeout: spec.timeout,
             deadline: None,
             lines: vec![],
@@ -133,7 +146,19 @@ impl LineWaiter {
         }
         let line = trim_end(&line);
 
-        if line.is_empty() || self.is_echo(line) || self.ignore.iter().any(|re| re.is_match(line)) {
+        if line.is_empty() {
+            return Step::Skipped;
+        }
+
+        if self.is_echo(line) {
+            self.synced = true;
+            if self.ignore_echo {
+                return Step::Skipped;
+            }
+        } else if !self.synced {
+            self.before_echo += 1;
+            return Step::Skipped;
+        } else if self.ignore.iter().any(|re| re.is_match(line)) {
             return Step::Skipped;
         }
 
@@ -173,6 +198,13 @@ impl LineWaiter {
 
     pub fn expired(&self, now: Instant) -> bool {
         self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    /// How many lines were dropped waiting for an echo that never came: a
+    /// device that does not echo, with `sync_on_echo` on, times out on
+    /// every call even though it answered.
+    pub fn missed_echo(&self) -> usize {
+        if self.synced { 0 } else { self.before_echo }
     }
 }
 
@@ -278,16 +310,40 @@ impl<K> WaitQueue<K> {
     }
 
     /// Ends the call that was sent and has waited past its timeout.
-    pub fn expire(&mut self, now: Instant) -> Option<K> {
+    /// Ends the call that was sent without waiting for its reply, as the link
+    /// it was sent on is gone.
+    pub fn abort_active(&mut self) -> Option<K> {
+        if self.waits.front()?.message.is_some() {
+            return None;
+        }
+        self.waits.pop_front().map(|active| active.key)
+    }
+
+    /// Ends the call whose turn came while its message cannot be sent.
+    pub fn refuse_next(&mut self) -> Option<K> {
+        self.waits.pop_front().map(|next| next.key)
+    }
+
+    /// Ends the active call when its timeout has passed, returning it with
+    /// the lines it dropped waiting for the echo ([`LineWaiter::missed_echo`]).
+    pub fn expire(&mut self, now: Instant) -> Option<(K, usize)> {
         let active = self.waits.front()?;
         if active.message.is_some() || !active.waiter.expired(now) {
             return None;
         }
 
         let active = self.waits.pop_front()?;
+        let missed_echo = active.waiter.missed_echo();
         self.drain = Some(Drain::new(active.waiter, now));
 
-        Some(active.key)
+        Some((active.key, missed_echo))
+    }
+
+    pub fn contains(&self, key: &K) -> bool
+    where
+        K: PartialEq,
+    {
+        self.waits.iter().any(|queued| &queued.key == key)
     }
 
     /// Drops every call whose key matches, sent or not.
@@ -311,8 +367,24 @@ impl<K> WaitQueue<K> {
 /// Compiles `pattern` to match a whole line, any byte included: Unicode mode
 /// would keep `.` from matching a byte that is not valid UTF-8.
 fn whole_line(pattern: &str, what: &str) -> Result<Regex, String> {
-    Regex::new(&format!("(?-u)^(?:{pattern})$"))
-        .map_err(|err| format!("invalid {what} pattern \"{pattern}\": {err}"))
+    compile(pattern, &format!("(?-u)^(?:{pattern})$"), what)
+}
+
+/// Compiles `wrapped`, the user's `pattern` with scope's additions; an error
+/// is reported on `pattern` alone, in one line.
+fn compile(pattern: &str, wrapped: &str, what: &str) -> Result<Regex, String> {
+    Regex::new(wrapped).map_err(|err| {
+        let err = Regex::new(pattern).err().unwrap_or(err).to_string();
+        let reason = err
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches("error: ")
+            .to_string();
+        format!("invalid {what} pattern \"{pattern}\": {reason}")
+    })
 }
 
 fn trim_end(mut line: &[u8]) -> &[u8] {
@@ -336,6 +408,8 @@ mod tests {
             ignore: vec![],
             strip: vec![],
             echoes: vec![],
+            ignore_echo: true,
+            sync_on_echo: false,
             timeout: None,
         }
     }
@@ -435,6 +509,88 @@ mod tests {
         .unwrap();
 
         assert!(err.starts_with("invalid ignore_msg pattern \"(\""), "{err}");
+    }
+
+    #[test]
+    fn an_invalid_pattern_is_reported_in_one_line_without_scope_additions() {
+        let err = LineWaiter::new(&spec("+CSQ")).err().unwrap();
+
+        assert_eq!(
+            err,
+            "invalid expected pattern \"+CSQ\": repetition operator missing expression"
+        );
+    }
+
+    #[test]
+    fn with_sync_on_echo_the_lines_before_the_echo_are_dropped() {
+        let mut waiter = LineWaiter::new(&WaitSpec {
+            echoes: vec![b"AT+CSQ".to_vec()],
+            sync_on_echo: true,
+            ..spec("OK")
+        })
+        .unwrap();
+
+        assert_eq!(
+            feed_all(
+                &mut waiter,
+                &[
+                    "AT+SLOW\r\r\n",
+                    "+SLOW: done\r\n",
+                    "OK\r\n",
+                    "AT+CSQ\r\r\n",
+                    "+CSQ: 20,99\r\n",
+                    "OK\r\n",
+                ]
+            ),
+            matched(&["+CSQ: 20,99"], "OK")
+        );
+    }
+
+    #[test]
+    fn with_sync_on_echo_the_echo_is_kept_when_not_ignored() {
+        let mut waiter = LineWaiter::new(&WaitSpec {
+            echoes: vec![b"AT".to_vec()],
+            sync_on_echo: true,
+            ignore_echo: false,
+            ..spec("OK")
+        })
+        .unwrap();
+
+        assert_eq!(
+            feed_all(&mut waiter, &["+CEREG: 1\r\n", "AT\r\n", "OK\r\n"]),
+            matched(&["AT"], "OK")
+        );
+    }
+
+    #[test]
+    fn missed_echo_counts_the_lines_dropped_before_an_echo_that_never_came() {
+        let spec = WaitSpec {
+            echoes: vec![b"AT+CSQ".to_vec()],
+            sync_on_echo: true,
+            ..spec("OK")
+        };
+
+        let mut waiter = LineWaiter::new(&spec).unwrap();
+        assert_eq!(feed_all(&mut waiter, &["+CSQ: 20,99", "OK"]), None);
+        assert_eq!(waiter.missed_echo(), 2);
+
+        let mut waiter = LineWaiter::new(&spec).unwrap();
+        assert_eq!(
+            feed_all(&mut waiter, &["late", "AT+CSQ", "+CSQ: 20,99"]),
+            None
+        );
+        assert_eq!(waiter.missed_echo(), 0);
+    }
+
+    #[test]
+    fn without_an_echo_to_wait_for_sync_on_echo_changes_nothing() {
+        let mut waiter = LineWaiter::new(&WaitSpec {
+            sync_on_echo: true,
+            ..spec("OK")
+        })
+        .unwrap();
+
+        assert!(waiter.feed(b"OK\r\n").is_some());
     }
 
     #[test]
@@ -622,17 +778,24 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(100);
 
-        assert_eq!(queue.expire(later), None);
+        assert_eq!(queue.expire(later).map(|(key, _)| key), None);
 
         queue.next_to_send(now);
-        assert_eq!(queue.expire(later), Some("first"));
-        assert_eq!(queue.expire(later), None);
+        assert_eq!(queue.expire(later).map(|(key, _)| key), Some("first"));
+        assert_eq!(queue.expire(later).map(|(key, _)| key), None);
 
         let sent = later + QUIET_AFTER_FAILURE;
         queue.next_to_send(sent);
-        assert_eq!(queue.expire(sent + Duration::from_millis(99)), None);
         assert_eq!(
-            queue.expire(sent + Duration::from_millis(100)),
+            queue
+                .expire(sent + Duration::from_millis(99))
+                .map(|(key, _)| key),
+            None
+        );
+        assert_eq!(
+            queue
+                .expire(sent + Duration::from_millis(100))
+                .map(|(key, _)| key),
             Some("second")
         );
     }
@@ -644,7 +807,7 @@ mod tests {
         let ms = |ms| now + Duration::from_millis(ms);
 
         queue.next_to_send(now);
-        assert_eq!(queue.expire(ms(100)), Some("AT+COPS=?"));
+        assert_eq!(queue.expire(ms(100)).map(|(key, _)| key), Some("AT+COPS=?"));
         assert_eq!(queue.next_to_send(ms(100)), None);
 
         assert_eq!(
@@ -742,6 +905,17 @@ mod tests {
 
         assert_eq!(queue.cancel(now, |key| *key == "a1"), vec!["a1"]);
         assert_eq!(queue.next_to_send(now), Some(b"b1".to_vec()));
+    }
+
+    #[test]
+    fn a_link_drop_ends_only_the_call_that_was_sent() {
+        let mut queue = queue_with(&["AT+CSQ", "AT+COPS?"]);
+
+        assert_eq!(queue.abort_active(), None);
+        queue.next_to_send(Instant::now());
+        assert_eq!(queue.abort_active(), Some("AT+CSQ"));
+        assert_eq!(queue.refuse_next(), Some("AT+COPS?"));
+        assert_eq!(queue.refuse_next(), None);
     }
 
     #[test]

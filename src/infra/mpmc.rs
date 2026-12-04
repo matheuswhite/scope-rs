@@ -54,6 +54,11 @@ impl<T: Clone> Consumer<T> {
     pub fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
         self.receiver.try_recv()
     }
+
+    /// Drops every message waiting, and returns how many there were.
+    pub fn discard(&self) -> usize {
+        self.receiver.try_iter().count()
+    }
 }
 
 impl<T: Clone> Producer<T> {
@@ -64,5 +69,27 @@ impl<T: Clone> Producer<T> {
     #[allow(unused)]
     pub fn produce_without_loopback(&self, data: T, id: Id) {
         self.channel.clone().send_data(data, Some(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discard_drops_only_this_consumers_queue() {
+        let mut channel = Channel::default();
+        let dropped = channel.new_consumer();
+        let kept = channel.new_consumer();
+        let producer = Arc::new(channel).new_producer();
+
+        producer.produce(1);
+        producer.produce(2);
+
+        assert_eq!(dropped.discard(), 2);
+        assert_eq!(dropped.discard(), 0);
+        assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(kept.try_recv(), Ok(1));
+        assert_eq!(kept.try_recv(), Ok(2));
     }
 }

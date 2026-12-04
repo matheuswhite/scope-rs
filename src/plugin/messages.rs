@@ -50,6 +50,14 @@ pub enum PluginExternalRequest {
         message: Vec<u8>,
         spec: WaitSpec,
     },
+    /// A suite starts a test, with its `config.test_timeout` in ms.
+    TestBegin {
+        timeout_ms: Option<u64>,
+    },
+    /// A suite's test ended with `outcome` ("pass", "fail" or "skip").
+    TestResult {
+        outcome: String,
+    },
     Log {
         level: LogLevel,
         message: String,
@@ -110,6 +118,13 @@ pub enum PluginResponse {
     SendAndWait(WaitResult),
     /// The plugin instance that made the call is gone; the call must stop.
     Unloaded,
+    /// Raise this as a Lua error where the call waits.
+    Raise(String),
+    TestBegin,
+    TestResult {
+        /// `!test stop` asked the suite to end.
+        stopping: bool,
+    },
     SysSleep,
     ReLiteral {
         literal: String,
@@ -172,6 +187,12 @@ impl PluginRequest {
         let strip: Option<Vec<String>> = opts.get("strip").map_err(|err| field("strip", err))?;
         let echoes: Option<Vec<mlua::String>> =
             opts.get("echo").map_err(|err| field("echo", err))?;
+        let ignore_echo: bool = opts
+            .get("ignore_echo")
+            .map_err(|err| field("ignore_echo", err))?;
+        let sync_on_echo: bool = opts
+            .get("sync_on_echo")
+            .map_err(|err| field("sync_on_echo", err))?;
 
         Ok(PluginRequest::External(
             PluginExternalRequest::SendAndWait {
@@ -187,6 +208,8 @@ impl PluginRequest {
                         .iter()
                         .map(|echo| echo.as_bytes().to_vec())
                         .collect(),
+                    ignore_echo,
+                    sync_on_echo,
                     timeout: timeout_ms
                         .filter(|timeout_ms| *timeout_ms != u64::MAX)
                         .map(Duration::from_millis),
@@ -328,6 +351,20 @@ impl PluginRequest {
                     address,
                     size,
                 })
+            }
+            ":test.begin" => {
+                let timeout_ms: Option<u64> = value
+                    .get(3)
+                    .map_err(|_| "Cannot get the test timeout as a whole number".to_string())?;
+
+                PluginRequest::External(PluginExternalRequest::TestBegin { timeout_ms })
+            }
+            ":test.result" => {
+                let outcome: String = value
+                    .get(3)
+                    .map_err(|_| "Cannot get the test result as a string".to_string())?;
+
+                PluginRequest::External(PluginExternalRequest::TestResult { outcome })
             }
             ":sys.sleep" => {
                 let time: u64 = value

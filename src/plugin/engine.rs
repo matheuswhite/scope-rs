@@ -1,5 +1,5 @@
 use super::{
-    Plugin, PluginUnloadMode, RecvData,
+    Plugin, PluginInterrupt, PluginUnloadMode, RecvData, SUITE_STOPPED,
     bridge::PluginEngineGate,
     installed::Installed,
     line_waiter::{LineWaiter, WaitError, WaitQueue},
@@ -22,14 +22,14 @@ use crate::{
 use chrono::Local;
 use regex::Regex;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Deref,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, RwLock, mpsc::Sender},
     time::{Duration, Instant},
 };
-use std::{path::Path, sync::mpsc::Receiver};
+use std::{path::Path, sync::atomic::Ordering, sync::mpsc::Receiver};
 use tokio::{
     runtime::Runtime,
     task::{self, yield_now},
@@ -120,11 +120,27 @@ pub enum PluginEngineCommand {
         err: String,
         data: Vec<u8>,
     },
-    /// `!test` with its arguments, resolved by [`suite::select`].
+    /// `!test` with its arguments, resolved by [`suite::select`]; `report`
+    /// learns how the suite ended.
     RunTests {
         args: Vec<String>,
+        report: Option<Sender<SuiteReport>>,
     },
     Exit,
+}
+
+/// How a suite started by [`PluginEngineCommand::RunTests`] ended.
+#[derive(Debug, PartialEq)]
+pub enum SuiteReport {
+    Finished {
+        passed: usize,
+        failed: usize,
+        skipped: usize,
+        /// `!test stop`, or unloading its plugin, cut it short.
+        stopped: bool,
+    },
+    /// The suite did not start.
+    NotRun,
 }
 
 pub struct PluginEngineConnections {
@@ -137,6 +153,7 @@ pub struct PluginEngineConnections {
     interface_type: InterfaceType,
     interface_cmd_sender: Sender<InterfaceCommand>,
     plugins_dir: PathBuf,
+    interrupt: Arc<PluginInterrupt>,
 }
 
 impl PluginEngine {
@@ -176,7 +193,9 @@ impl PluginEngine {
         let mut interface_recv_reqs: Vec<PluginMethodMessage<PluginExternalRequest>> = vec![];
         let mut rtt_read_reqs: Vec<PluginMethodMessage<PluginExternalRequest>> = vec![];
         let mut waits: WaitQueue<u64> = WaitQueue::default();
-        let mut running_suites: HashMap<Arc<String>, u64> = HashMap::new();
+        let mut suites = Suites::default();
+        let mut reloads: HashMap<Arc<String>, Plugin> = HashMap::new();
+        let mut told_no_echo: HashSet<Arc<String>> = HashSet::new();
         let mut rx_lines = RxLines::default();
         let hooks = RecvHooks::of(&private.interface_type);
         let err_regex = Regex::new(r#".*: \[string ".*"]:"#).unwrap();
@@ -191,6 +210,7 @@ impl PluginEngine {
             &private.logger,
             &err_regex,
             &private.plugins_dir,
+            &private.interrupt,
         )
         .await;
 
@@ -222,14 +242,40 @@ impl PluginEngine {
                         };
 
                         if let Some(plugin) = plugin_list.get_mut(&plugin_name) {
-                            stop_calls(
-                                &plugin.disown_calls(),
-                                &mut waits,
-                                [&mut interface_recv_reqs, &mut rtt_read_reqs],
-                                &engine_gate,
-                            );
-                            plugin.spawn_method_call(&mut engine_gate, "on_unload", (), false);
-                            plugin.set_unload_mode(PluginUnloadMode::Reload);
+                            let source = Self::reload_source(&filepath, plugin.source());
+                            let plugin_name = Arc::new(plugin_name);
+                            match Self::prepare_plugin(
+                                plugin_name.clone(),
+                                source,
+                                &private.logger,
+                                &private.plugins_dir,
+                                &private.interrupt,
+                            ) {
+                                Ok(next) => {
+                                    let calls = plugin.disown_calls();
+                                    suites.abandon(&calls, &private.interrupt);
+                                    stop_calls(
+                                        &calls,
+                                        &mut waits,
+                                        [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                                        &engine_gate,
+                                    );
+                                    plugin.spawn_method_call(
+                                        &mut engine_gate,
+                                        "on_unload",
+                                        (),
+                                        false,
+                                    );
+                                    plugin.set_unload_mode(PluginUnloadMode::Reload);
+                                    reloads.insert(plugin_name, next);
+                                }
+                                Err(err) => error!(
+                                    private.logger,
+                                    "Plugin \"{}\" was not reloaded, the loaded version keeps running: {}",
+                                    plugin_name,
+                                    err
+                                ),
+                            }
 
                             continue 'plugin_engine_loop;
                         }
@@ -245,6 +291,7 @@ impl PluginEngine {
                             &mut plugin_list,
                             private.logger.clone(),
                             &private.plugins_dir,
+                            &private.interrupt,
                         )
                         .await
                         {
@@ -282,6 +329,7 @@ impl PluginEngine {
                                 &mut plugin_list,
                                 private.logger.clone(),
                                 &private.plugins_dir,
+                                &private.interrupt,
                             )
                             .await
                             {
@@ -291,7 +339,16 @@ impl PluginEngine {
                         }
 
                         // Persist. `add` dedupes, so re-installing is idempotent.
-                        let newly_added = installed.add(&plugin_name);
+                        let given = Self::lua_path(&filepath);
+                        let source = std::fs::canonicalize(&given)
+                            .ok()
+                            .or_else(|| {
+                                plugin_list
+                                    .get(&plugin_name)
+                                    .map(|plugin| plugin.source().to_path_buf())
+                            })
+                            .unwrap_or(given);
+                        let newly_added = installed.add(&plugin_name, &source);
                         if let Err(err) = installed.save(dir) {
                             error!(private.logger, "{}", err);
                             continue 'plugin_engine_loop;
@@ -365,6 +422,16 @@ impl PluginEngine {
                         success!(private.logger, "Plugin \"{}\" uninstalled", plugin_name);
                     }
                     PluginEngineCommand::ListInstalledPlugins => {
+                        let mut loaded = plugin_list
+                            .keys()
+                            .map(|name| name.to_string())
+                            .collect::<Vec<_>>();
+                        loaded.sort();
+                        if loaded.is_empty() {
+                            info!(private.logger, "No plugins loaded");
+                        } else {
+                            info!(private.logger, "Loaded plugins: {}", loaded.join(", "));
+                        }
                         match Installed::load(&private.plugins_dir) {
                             Ok(installed) if installed.names().is_empty() => {
                                 info!(private.logger, "No plugins installed");
@@ -385,8 +452,10 @@ impl PluginEngine {
                             continue 'plugin_engine_loop;
                         };
 
+                        let calls = plugin.disown_calls();
+                        suites.abandon(&calls, &private.interrupt);
                         stop_calls(
-                            &plugin.disown_calls(),
+                            &calls,
                             &mut waits,
                             [&mut interface_recv_reqs, &mut rtt_read_reqs],
                             &engine_gate,
@@ -426,6 +495,7 @@ impl PluginEngine {
                     }
                     PluginEngineCommand::SerialDisconnected { port, baudrate } => {
                         rx_lines.reset();
+                        fail_on_disconnect(&mut waits, &mut interface_recv_reqs, &engine_gate);
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
                                 &mut engine_gate,
@@ -447,6 +517,7 @@ impl PluginEngine {
                     }
                     PluginEngineCommand::RttDisconnected { target, channel } => {
                         rx_lines.reset();
+                        fail_on_disconnect(&mut waits, &mut interface_recv_reqs, &engine_gate);
                         for plugin in plugin_list.values_mut() {
                             plugin.spawn_method_call(
                                 &mut engine_gate,
@@ -456,7 +527,24 @@ impl PluginEngine {
                             );
                         }
                     }
-                    PluginEngineCommand::RunTests { args } => {
+                    PluginEngineCommand::RunTests { args, report } => {
+                        if args == ["stop"] {
+                            stop_suites(
+                                &mut suites,
+                                &mut waits,
+                                [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                                &engine_gate,
+                                &private,
+                            );
+                            continue 'plugin_engine_loop;
+                        }
+
+                        if args.is_empty() {
+                            Self::list_suites(&plugin_list, &private.logger);
+                            send_report(report, SuiteReport::NotRun);
+                            continue 'plugin_engine_loop;
+                        }
+
                         let catalog = plugin_list
                             .iter()
                             .map(|(name, plugin)| (name.clone(), plugin.tests()))
@@ -465,31 +553,40 @@ impl PluginEngine {
                             Ok(selection) => selection,
                             Err(err) => {
                                 error!(private.logger, "{}", err);
+                                send_report(report, SuiteReport::NotRun);
                                 continue 'plugin_engine_loop;
                             }
                         };
 
-                        if running_suites.contains_key(&selection.plugin) {
+                        if suites.has(&selection.plugin) {
                             error!(
                                 private.logger,
-                                "A test suite is already running on plugin \"{}\"",
+                                "A test suite of plugin \"{}\" is already running or waiting",
                                 selection.plugin
                             );
+                            send_report(report, SuiteReport::NotRun);
                             continue 'plugin_engine_loop;
                         }
 
-                        let Some(plugin) = plugin_list.get_mut(&selection.plugin) else {
-                            continue 'plugin_engine_loop;
-                        };
-                        match plugin.spawn_test_suite(&mut engine_gate, selection.tests) {
-                            Some(method_id) => {
-                                running_suites.insert(selection.plugin, method_id);
-                            }
-                            None => error!(
+                        if let Some((running, _)) = &suites.running {
+                            info!(
                                 private.logger,
-                                "Plugin \"{}\" is being unloaded", selection.plugin
-                            ),
+                                "Test suite of \"{}\" queued: it runs after the one of \"{}\"",
+                                selection.plugin,
+                                running
+                            );
+                            suites.queued.push_back((selection, report));
+                            continue 'plugin_engine_loop;
                         }
+
+                        Self::start_suite(
+                            selection,
+                            report,
+                            &mut plugin_list,
+                            &mut engine_gate,
+                            &mut suites,
+                            &private,
+                        );
                     }
                     PluginEngineCommand::RttReadResult {
                         plugin_name,
@@ -689,14 +786,50 @@ impl PluginEngine {
                 },
             );
 
-            if let Some(method_id) = waits.expire(Instant::now()) {
+            if let Some((method_id, missed_echo)) = waits.expire(Instant::now()) {
                 engine_gate.respond(
                     method_id,
                     PluginResponse::SendAndWait(Err(WaitError::Timeout)),
                 );
+                if missed_echo > 0
+                    && let Some(name) = plugin_list
+                        .iter()
+                        .find(|(_, plugin)| plugin.owns(method_id))
+                        .map(|(name, _)| name.clone())
+                    && told_no_echo.insert(name.clone())
+                {
+                    warning!(
+                        private.logger,
+                        "Plugin \"{}\": send_and_wait timed out without the echo of what it sent, dropping the {} line(s) received meanwhile. A device that does not echo needs config.sync_on_echo = false",
+                        name,
+                        missed_echo
+                    );
+                }
             }
 
-            send_next_wait(&mut waits, &private);
+            if let Some((suite_plugin, suite_call)) = &suites.running
+                && let Some(plugin) = plugin_list.get(suite_plugin)
+                && (waits.contains(suite_call)
+                    || interface_recv_reqs
+                        .iter()
+                        .chain(rtt_read_reqs.iter())
+                        .any(|req| req.method_id == *suite_call))
+                && let Some(ms) = plugin.take_expired_test_timeout(Instant::now())
+            {
+                cancel_calls(
+                    &HashSet::from([*suite_call]),
+                    &mut waits,
+                    [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                    &engine_gate,
+                    || {
+                        PluginResponse::Raise(format!(
+                            "the test ran past config.test_timeout ({ms} ms)"
+                        ))
+                    },
+                );
+            }
+
+            send_next_wait(&mut waits, &private, &engine_gate);
 
             while let Ok(PluginMethodMessage {
                 plugin_name,
@@ -707,8 +840,11 @@ impl PluginEngine {
                 let finished = matches!(data, PluginExternalRequest::Finish { .. });
                 if finished {
                     engine_gate.finished(method_id);
-                    if running_suites.get(&plugin_name) == Some(&method_id) {
-                        running_suites.remove(&plugin_name);
+                    if suites.is_running_call(&plugin_name, method_id) {
+                        suites.end(&private.interrupt);
+                        if let Some(plugin) = plugin_list.get(&plugin_name) {
+                            plugin.set_test_timeout(None);
+                        }
                     }
                 }
 
@@ -768,7 +904,11 @@ impl PluginEngine {
                     super::messages::PluginExternalRequest::SerialRecv { timeout } => {
                         match private.interface_type {
                             InterfaceType::Serial => {
-                                if timeout.is_some_and(|t| Instant::now() >= t) {
+                                if !private.is_connected() {
+                                    Some(disconnected_recv(&PluginExternalRequest::SerialRecv {
+                                        timeout,
+                                    }))
+                                } else if timeout.is_some_and(|t| Instant::now() >= t) {
                                     Some(PluginResponse::SerialRecv {
                                         err: "timeout".to_string(),
                                         message: vec![],
@@ -834,7 +974,11 @@ impl PluginEngine {
                     super::messages::PluginExternalRequest::RttRecv { timeout } => {
                         match private.interface_type {
                             InterfaceType::Rtt => {
-                                if timeout.is_some_and(|t| Instant::now() >= t) {
+                                if !private.is_connected() {
+                                    Some(disconnected_recv(&PluginExternalRequest::RttRecv {
+                                        timeout,
+                                    }))
+                                } else if timeout.is_some_and(|t| Instant::now() >= t) {
                                     Some(PluginResponse::RttRecv {
                                         err: "timeout".to_string(),
                                         message: vec![],
@@ -927,6 +1071,28 @@ impl PluginEngine {
                                 })
                         }
                     },
+                    PluginExternalRequest::TestBegin { timeout_ms } => {
+                        if suites.is_running_call(&plugin_name, method_id) {
+                            plugin.set_test_timeout(timeout_ms);
+                        }
+                        Some(PluginResponse::TestBegin)
+                    }
+                    PluginExternalRequest::TestResult { outcome } => {
+                        plugin.set_test_timeout(None);
+                        if suites.is_running_call(&plugin_name, method_id) {
+                            match outcome.as_str() {
+                                "pass" => suites.passed += 1,
+                                "fail" => suites.failed += 1,
+                                _ => suites.skipped += 1,
+                            }
+                        }
+                        let stopping =
+                            suites.stopping && suites.is_running_call(&plugin_name, method_id);
+                        if stopping {
+                            private.interrupt.stop_suite.store(false, Ordering::Relaxed);
+                        }
+                        Some(PluginResponse::TestResult { stopping })
+                    }
                     PluginExternalRequest::SendAndWait {
                         interface,
                         message,
@@ -943,7 +1109,7 @@ impl PluginEngine {
                             match LineWaiter::new(&spec) {
                                 Ok(waiter) => {
                                     waits.push(method_id, message, waiter);
-                                    send_next_wait(&mut waits, &private);
+                                    send_next_wait(&mut waits, &private, &engine_gate);
                                     None
                                 }
                                 Err(err) => {
@@ -971,33 +1137,20 @@ impl PluginEngine {
                     }
                     messages::PluginExternalRequest::Finish { fn_name } => {
                         if fn_name.as_str() == "on_unload" {
+                            let calls = plugin.disown_calls();
+                            suites.abandon(&calls, &private.interrupt);
                             stop_calls(
-                                &plugin.disown_calls(),
+                                &calls,
                                 &mut waits,
                                 [&mut interface_recv_reqs, &mut rtt_read_reqs],
                                 &engine_gate,
                             );
 
-                            if let PluginUnloadMode::Reload = plugin.unload_mode() {
-                                match Self::load_plugin(
-                                    &mut engine_gate,
-                                    plugin_name.clone(),
-                                    plugin.filepath(),
-                                    &mut plugin_list,
-                                    private.logger.clone(),
-                                    &private.plugins_dir,
-                                )
-                                .await
-                                {
-                                    Ok(_) => success!(
-                                        private.logger,
-                                        "Plugin \"{}\" reloaded",
-                                        plugin_name
-                                    ),
-                                    Err(err) => {
-                                        error!(private.logger, "{}", err_regex.replace(&err, ""));
-                                    }
-                                }
+                            if let PluginUnloadMode::Reload = plugin.unload_mode()
+                                && let Some(next) = reloads.remove(&plugin_name)
+                            {
+                                Self::start_plugin(&mut engine_gate, next, &mut plugin_list);
+                                success!(private.logger, "Plugin \"{}\" reloaded", plugin_name);
                             } else {
                                 warning!(private.logger, "Plugin \"{}\" unloaded", plugin_name);
                             }
@@ -1020,7 +1173,20 @@ impl PluginEngine {
                 engine_gate.respond(method_id, rsp);
             }
 
-            send_next_wait(&mut waits, &private);
+            send_next_wait(&mut waits, &private, &engine_gate);
+
+            if suites.running.is_none()
+                && let Some((next, report)) = suites.queued.pop_front()
+            {
+                Self::start_suite(
+                    next,
+                    report,
+                    &mut plugin_list,
+                    &mut engine_gate,
+                    &mut suites,
+                    &private,
+                );
+            }
 
             if let Ok(tx_msg) = private.tx_consumer.try_recv() {
                 for plugin in plugin_list.values_mut() {
@@ -1066,6 +1232,7 @@ impl PluginEngine {
         logger: &Logger,
         err_regex: &Regex,
         dir: &Path,
+        interrupt: &Arc<PluginInterrupt>,
     ) {
         let installed = match Installed::load(dir) {
             Ok(installed) => installed,
@@ -1076,9 +1243,13 @@ impl PluginEngine {
         };
 
         for name in installed.names() {
-            // Load from the staged copy in the plugins directory; `load_plugin`
-            // re-stages (a no-op when source == dest) and loads it.
-            let source = dir.join(format!("{}.lua", name));
+            // Load from the file it was installed from, so the user's edits
+            // since then apply; without one, from the staged copy.
+            let source = installed
+                .source(name)
+                .filter(|source| source.exists())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.join(format!("{}.lua", name)));
             match Self::load_plugin(
                 engine_gate,
                 Arc::new(name.clone()),
@@ -1086,6 +1257,7 @@ impl PluginEngine {
                 plugin_list,
                 logger.clone(),
                 dir,
+                interrupt,
             )
             .await
             {
@@ -1102,7 +1274,23 @@ impl PluginEngine {
         plugin_list: &mut HashMap<Arc<String>, Plugin>,
         logger: Logger,
         dir: &Path,
+        interrupt: &Arc<PluginInterrupt>,
     ) -> Result<(), String> {
+        let plugin = Self::prepare_plugin(plugin_name, filepath, &logger, dir, interrupt)?;
+        Self::start_plugin(gate, plugin, plugin_list);
+
+        Ok(())
+    }
+
+    /// Stages the plugin and builds its Lua state, without running `on_load`:
+    /// a reload checks the new version this way before unloading the old one.
+    fn prepare_plugin(
+        plugin_name: Arc<String>,
+        filepath: PathBuf,
+        logger: &Logger,
+        dir: &Path,
+        interrupt: &Arc<PluginInterrupt>,
+    ) -> Result<Plugin, String> {
         // These names belong to the embedded standard-library modules the engine
         // writes into the plugins directory; a plugin may not shadow them.
         if matches!(plugin_name.as_str(), "scope" | "shell" | "test") {
@@ -1118,7 +1306,14 @@ impl PluginEngine {
         };
 
         if !source.exists() {
-            return Err(format!("Filepath \"{:?}\" doesn't exist!", source));
+            return Err(match std::env::current_dir() {
+                Ok(cwd) if source.is_relative() => format!(
+                    "File \"{}\" not found (relative to {})",
+                    source.display(),
+                    cwd.display()
+                ),
+                _ => format!("File \"{}\" not found", source.display()),
+            });
         }
 
         // Stage the plugin into the known plugins directory next to the bundled
@@ -1128,12 +1323,14 @@ impl PluginEngine {
         // `!plugin reload` re-copies the (possibly edited) source.
         let dest = stage_plugin(dir, &source, plugin_name.as_str())?;
 
-        let mut plugin = Plugin::new(
+        let plugin = Plugin::new(
             plugin_name.clone(),
             source,
             dest,
             logger.clone().with_source((*plugin_name).clone()),
-        )?;
+            interrupt.clone(),
+        )
+        .map_err(|err| err.lines().next().unwrap_or_default().to_string())?;
         for (legacy, byte, line) in RecvHooks::DEPRECATED {
             if plugin.defines(legacy) {
                 warning!(
@@ -1146,11 +1343,178 @@ impl PluginEngine {
                 );
             }
         }
+        let unknown = plugin.unknown_config_keys();
+        if !unknown.is_empty() {
+            warning!(
+                logger,
+                "Plugin \"{}\": scope does not know M.config.{}; check the spelling",
+                plugin_name,
+                unknown.join(", M.config.")
+            );
+        }
+
+        Ok(plugin)
+    }
+
+    fn start_plugin(
+        gate: &mut PluginEngineGate,
+        mut plugin: Plugin,
+        plugin_list: &mut HashMap<Arc<String>, Plugin>,
+    ) {
         plugin.spawn_method_call(gate, "on_load", (), false);
+        plugin_list.insert(plugin.name(), plugin);
+    }
 
-        plugin_list.insert(plugin_name.clone(), plugin);
+    /// The path of a plugin file as typed: `.lua` is optional.
+    fn lua_path(filepath: &str) -> PathBuf {
+        let path = PathBuf::from(filepath);
+        if path.extension().is_none() {
+            path.with_extension("lua")
+        } else {
+            path
+        }
+    }
 
-        Ok(())
+    /// The file `!plugin load <filepath>` reloads a loaded plugin from: the
+    /// one typed when it exists, else the one the plugin came from.
+    fn reload_source(filepath: &str, current: &Path) -> PathBuf {
+        let given = Self::lua_path(filepath);
+        if given.exists() {
+            given
+        } else {
+            current.to_path_buf()
+        }
+    }
+
+    fn list_suites(plugin_list: &HashMap<Arc<String>, Plugin>, logger: &Logger) {
+        let mut suites = plugin_list
+            .iter()
+            .map(|(name, plugin)| (name.to_string(), plugin.tests().len()))
+            .filter(|(_, tests)| *tests > 0)
+            .map(|(name, tests)| {
+                format!("{name} ({tests} test{})", if tests == 1 { "" } else { "s" })
+            })
+            .collect::<Vec<_>>();
+        suites.sort();
+
+        if suites.is_empty() {
+            info!(
+                logger,
+                "No loaded plugin has tests (functions named test_*)"
+            );
+        } else {
+            info!(
+                logger,
+                "Test suites: {}. Run one with !test <plugin>",
+                suites.join(", ")
+            );
+        }
+    }
+
+    fn start_suite(
+        selection: suite::Selection,
+        report: Option<Sender<SuiteReport>>,
+        plugin_list: &mut HashMap<Arc<String>, Plugin>,
+        gate: &mut PluginEngineGate,
+        suites: &mut Suites,
+        private: &PluginEngineConnections,
+    ) {
+        let Some(plugin) = plugin_list.get_mut(&selection.plugin) else {
+            error!(
+                private.logger,
+                "Plugin \"{}\" is no longer loaded: its test suite was dropped", selection.plugin
+            );
+            send_report(report, SuiteReport::NotRun);
+            return;
+        };
+
+        if !private.is_connected() {
+            warning!(
+                private.logger,
+                "The interface is not connected: calls to the device fail with \"disconnected\""
+            );
+        }
+
+        match plugin.spawn_test_suite(gate, selection.tests) {
+            Some(method_id) => {
+                suites.running = Some((selection.plugin, method_id));
+                suites.report = report;
+                suites.passed = 0;
+                suites.failed = 0;
+                suites.skipped = 0;
+            }
+            None => {
+                error!(
+                    private.logger,
+                    "Plugin \"{}\" is being unloaded", selection.plugin
+                );
+                send_report(report, SuiteReport::NotRun);
+            }
+        }
+    }
+}
+
+/// The `!test` suites: one runs at a time, so that two suites never talk to
+/// the device at once; the others wait their turn.
+#[derive(Default)]
+struct Suites {
+    running: Option<(Arc<String>, u64)>,
+    /// `!test stop` asked the running suite to end.
+    stopping: bool,
+    /// The running suite's results so far.
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    /// Who learns how the running suite ended.
+    report: Option<Sender<SuiteReport>>,
+    queued: VecDeque<(suite::Selection, Option<Sender<SuiteReport>>)>,
+}
+
+impl Suites {
+    fn is_running_call(&self, plugin: &Arc<String>, method_id: u64) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(running, id)| running == plugin && *id == method_id)
+    }
+
+    fn has(&self, plugin: &Arc<String>) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(running, _)| running == plugin)
+            || self
+                .queued
+                .iter()
+                .any(|(queued, _)| &queued.plugin == plugin)
+    }
+
+    /// The running suite is over: tell whoever waits for it how it went.
+    fn end(&mut self, interrupt: &PluginInterrupt) {
+        // A `!test stop` that came too late to stop it must not stop the next.
+        interrupt.stop_suite.store(false, Ordering::Relaxed);
+        self.running = None;
+        send_report(
+            self.report.take(),
+            SuiteReport::Finished {
+                passed: self.passed,
+                failed: self.failed,
+                skipped: self.skipped,
+                stopped: self.stopping,
+            },
+        );
+        self.stopping = false;
+    }
+
+    /// Ends the running suite when it is one of `calls`, those of a plugin
+    /// instance being unloaded, without waiting for its `Finish`.
+    fn abandon(&mut self, calls: &HashSet<u64>, interrupt: &PluginInterrupt) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|(_, id)| calls.contains(id))
+        {
+            self.stopping = true;
+            self.end(interrupt);
+        }
     }
 }
 
@@ -1162,24 +1526,129 @@ fn stop_calls(
     reqs: [&mut Vec<PluginMethodMessage<PluginExternalRequest>>; 2],
     gate: &PluginEngineGate,
 ) {
+    cancel_calls(calls, waits, reqs, gate, || PluginResponse::Unloaded);
+}
+
+/// `!test stop`: stops the running suite and drops the queued ones.
+fn stop_suites(
+    suites: &mut Suites,
+    waits: &mut WaitQueue<u64>,
+    reqs: [&mut Vec<PluginMethodMessage<PluginExternalRequest>>; 2],
+    gate: &PluginEngineGate,
+    private: &PluginEngineConnections,
+) {
+    let dropped = std::mem::take(&mut suites.queued)
+        .into_iter()
+        .map(|(_, report)| send_report(report, SuiteReport::NotRun))
+        .count();
+
+    match &suites.running {
+        Some((plugin, method_id)) => {
+            suites.stopping = true;
+            let stopped_a_wait =
+                cancel_calls(&HashSet::from([*method_id]), waits, reqs, gate, || {
+                    PluginResponse::Raise(SUITE_STOPPED.to_string())
+                });
+            // Without a wait to stop, the suite's hook or sys.sleep_ms does.
+            if stopped_a_wait {
+                private.interrupt.stop_suite.store(false, Ordering::Relaxed);
+            }
+            info!(private.logger, "Stopping the test suite of \"{}\"", plugin);
+        }
+        None => {
+            private.interrupt.stop_suite.store(false, Ordering::Relaxed);
+            info!(private.logger, "No test suite is running");
+        }
+    }
+
+    if dropped > 0 {
+        info!(private.logger, "Dropped {} queued test suite(s)", dropped);
+    }
+}
+
+/// Answers `response` to the requests of `calls` waiting in the engine, and
+/// returns whether there was one.
+fn cancel_calls(
+    calls: &HashSet<u64>,
+    waits: &mut WaitQueue<u64>,
+    reqs: [&mut Vec<PluginMethodMessage<PluginExternalRequest>>; 2],
+    gate: &PluginEngineGate,
+    response: impl Fn() -> PluginResponse,
+) -> bool {
+    let mut cancelled = false;
     for method_id in waits.cancel(Instant::now(), |method_id| calls.contains(method_id)) {
-        gate.respond(method_id, PluginResponse::Unloaded);
+        gate.respond(method_id, response());
+        cancelled = true;
     }
     for reqs in reqs {
         reqs.retain(|req| {
             if !calls.contains(&req.method_id) {
                 return true;
             }
-            gate.respond(req.method_id, PluginResponse::Unloaded);
+            gate.respond(req.method_id, response());
+            cancelled = true;
             false
         });
+    }
+    cancelled
+}
+
+fn send_report(report: Option<Sender<SuiteReport>>, outcome: SuiteReport) {
+    if let Some(report) = report {
+        let _ = report.send(outcome);
     }
 }
 
 /// Sends the `send_and_wait` message whose turn has come, if any.
-fn send_next_wait(waits: &mut WaitQueue<u64>, private: &PluginEngineConnections) {
-    if let Some(message) = waits.next_to_send(Instant::now()) {
-        private.transmit(message);
+fn send_next_wait(
+    waits: &mut WaitQueue<u64>,
+    private: &PluginEngineConnections,
+    gate: &PluginEngineGate,
+) {
+    while let Some(message) = waits.next_to_send(Instant::now()) {
+        if private.is_connected() {
+            private.transmit(message);
+            return;
+        }
+
+        if let Some(method_id) = waits.refuse_next() {
+            gate.respond(
+                method_id,
+                PluginResponse::SendAndWait(Err(WaitError::Disconnected)),
+            );
+        }
+    }
+}
+
+/// Ends the `send_and_wait` call on the wire and every pending `recv`, as the
+/// link they were waiting on dropped.
+fn fail_on_disconnect(
+    waits: &mut WaitQueue<u64>,
+    recv_reqs: &mut Vec<PluginMethodMessage<PluginExternalRequest>>,
+    gate: &PluginEngineGate,
+) {
+    if let Some(method_id) = waits.abort_active() {
+        gate.respond(
+            method_id,
+            PluginResponse::SendAndWait(Err(WaitError::Disconnected)),
+        );
+    }
+    for req in recv_reqs.drain(..) {
+        gate.respond(req.method_id, disconnected_recv(&req.data));
+    }
+}
+
+fn disconnected_recv(req: &PluginExternalRequest) -> PluginResponse {
+    let err = "disconnected".to_string();
+    match req {
+        PluginExternalRequest::RttRecv { .. } => PluginResponse::RttRecv {
+            err,
+            message: vec![],
+        },
+        _ => PluginResponse::SerialRecv {
+            err,
+            message: vec![],
+        },
     }
 }
 
@@ -1226,6 +1695,24 @@ impl RecvHooks {
 }
 
 impl PluginEngineConnections {
+    fn is_connected(&self) -> bool {
+        let shared = self
+            .interface_shared
+            .read()
+            .expect("Cannot get interface lock for read");
+        match shared.deref() {
+            InterfaceShared::Serial(serial) => {
+                matches!(
+                    serial.mode,
+                    crate::interfaces::serial_if::SerialMode::Connected
+                )
+            }
+            InterfaceShared::Rtt(rtt) => {
+                matches!(rtt.mode, crate::interfaces::rtt_if::RttMode::Connected)
+            }
+        }
+    }
+
     /// Sends `message` on the active interface, as the plugin engine.
     fn transmit(&self, message: Vec<u8>) {
         self.tx_producer.produce_without_loopback(
@@ -1250,6 +1737,7 @@ impl PluginEngineConnections {
         interface_type: InterfaceType,
         interface_cmd_sender: Sender<InterfaceCommand>,
         plugins_dir: PathBuf,
+        interrupt: Arc<PluginInterrupt>,
     ) -> Self {
         Self {
             logger,
@@ -1261,13 +1749,17 @@ impl PluginEngineConnections {
             interface_type,
             interface_cmd_sender,
             plugins_dir,
+            interrupt,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PluginEngine, PluginEngineCommand, PluginEngineConnections, STDLIB, stage_plugin};
+    use super::{
+        PluginEngine, PluginEngineCommand, PluginEngineConnections, PluginInterrupt, STDLIB,
+        stage_plugin,
+    };
     use crate::infra::{
         logger::{LogMessage, Logger},
         messages::TimedBytes,
@@ -1276,11 +1768,12 @@ mod tests {
     };
     use crate::interfaces::{
         InterfaceShared, InterfaceType,
-        serial_if::{SerialSetup, SerialShared},
+        serial_if::{SerialMode, SerialSetup, SerialShared},
     };
     use chrono::Local;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
@@ -1428,6 +1921,7 @@ return M
             }
             b"modem at AT+CGATT?\r\n" => Some(b"uart:~$ modem at AT+CGATT?\r\n+CGATT: 1\r\nOK\r\n"),
             b"modem at AT+CSQ\r\n" => Some(b"uart:~$ modem at AT+CSQ\r\n+CME ERROR: 10\r\n"),
+            b"modem at AT+NOECHO\r\n" => Some(b"OK\r\n"),
             _ => None,
         }
     }
@@ -1443,10 +1937,15 @@ return M
         logs: mpsc::Receiver<LogMessage>,
         seen: Vec<String>,
         sent: Vec<Vec<u8>>,
+        interrupt: Arc<PluginInterrupt>,
     }
 
     impl Rig {
         fn new(tag: &str) -> Self {
+            Self::with_link(tag, SerialMode::Connected)
+        }
+
+        fn with_link(tag: &str, mode: SerialMode) -> Self {
             let tmp = TempDir::new(tag);
             let mut tx = Channel::default();
             let wire = tx.new_consumer();
@@ -1457,6 +1956,7 @@ return M
             let device = Arc::new(rx).new_producer();
 
             let (logger, logs) = Logger::new("test".to_string());
+            let interrupt = Arc::new(PluginInterrupt::default());
             let (interface_sender, _) = mpsc::channel();
             let (sender, receiver) = mpsc::channel();
             let engine = PluginEngine::spawn_plugin_engine(
@@ -1465,13 +1965,16 @@ return M
                     tx.new_producer(),
                     engine_tx,
                     engine_rx,
-                    Shared::new(InterfaceShared::Serial(SerialShared::new(
-                        SerialSetup::default(),
-                    ))),
+                    Shared::new(InterfaceShared::Serial({
+                        let mut shared = SerialShared::new(SerialSetup::default());
+                        shared.mode = mode;
+                        shared
+                    })),
                     100,
                     InterfaceType::Serial,
                     interface_sender,
                     tmp.path().join("plugins"),
+                    interrupt.clone(),
                 ),
                 sender.clone(),
                 receiver,
@@ -1486,16 +1989,23 @@ return M
                 logs,
                 seen: vec![],
                 sent: vec![],
+                interrupt,
             }
         }
 
         fn load(&mut self, name: &str, code: &str) {
             let source = self.tmp.path().join(format!("{name}.lua"));
             fs::write(&source, code).unwrap();
+            let loaded = format!("Plugin \"{name}\" loaded");
+            let before = self.count(&loaded);
             self.send(PluginEngineCommand::LoadPlugin {
                 filepath: source.to_str().unwrap().to_string(),
             });
-            self.wait_for_log(&format!("Plugin \"{name}\" loaded"));
+            self.wait_until(&format!("\"{loaded}\""), |rig| rig.count(&loaded) > before);
+        }
+
+        fn count(&self, text: &str) -> usize {
+            self.seen.iter().filter(|line| line.contains(text)).count()
         }
 
         fn send(&self, command: PluginEngineCommand) {
@@ -1505,6 +2015,7 @@ return M
         fn test(&self, args: &[&str]) {
             self.send(PluginEngineCommand::RunTests {
                 args: args.iter().map(|arg| arg.to_string()).collect(),
+                report: None,
             });
         }
 
@@ -1608,6 +2119,7 @@ return M
             plugin_name: "modem".to_string(),
         });
         rig.wait_for_log("[modem:test] Stopped: the plugin was unloaded");
+        rig.wait_for_log("Plugin \"modem\" unloaded");
 
         rig.load(
             "modem",
@@ -1623,6 +2135,89 @@ return M
             !rig.seen.iter().any(|line| line.contains("already running")),
             "{:#?}",
             rig.seen
+        );
+    }
+
+    #[test]
+    fn a_device_without_echo_is_pointed_at_sync_on_echo_once() {
+        let mut rig = Rig::new("no-echo");
+        rig.load(
+            "noecho",
+            r#"
+local scope = require("scope")
+local M = { config = { send_prefix = "modem at", default_timeout = 200 } }
+
+function M.test_a()
+    local _, err = scope.serial.send_and_wait("AT+NOECHO")
+    scope.log.info("a: " .. err)
+end
+
+function M.test_b()
+    local _, err = scope.serial.send_and_wait("AT+NOECHO")
+    scope.log.info("b: " .. err)
+end
+
+function M.test_c()
+    M.config.sync_on_echo = false
+    local _, matched = scope.serial.send_and_wait("AT+NOECHO")
+    scope.log.info("c: " .. matched)
+end
+
+return M
+"#,
+        );
+
+        rig.test(&["noecho"]);
+        rig.wait_for_log("[noecho:test] c: OK");
+
+        assert!(
+            rig.count("[noecho:test] a: timeout") == 1,
+            "{:#?}",
+            rig.seen
+        );
+        assert!(
+            rig.count("[noecho:test] b: timeout") == 1,
+            "{:#?}",
+            rig.seen
+        );
+        assert_eq!(
+            rig.count("config.sync_on_echo = false"),
+            1,
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn unloading_a_plugin_mid_suite_reports_the_suite_as_stopped() {
+        let mut rig = Rig::new("unload-report");
+        let silent = b"modem at AT+SILENT\r\n".to_vec();
+        rig.load(
+            "modem",
+            &SILENT_PLUGIN.replace(
+                "local M = {}",
+                "local M = { config = { send_prefix = \"modem at\" } }",
+            ),
+        );
+        let (report, outcome) = std::sync::mpsc::channel();
+        rig.send(PluginEngineCommand::RunTests {
+            args: vec!["modem".to_string()],
+            report: Some(report),
+        });
+        rig.wait_until("AT+SILENT on the wire", |rig| rig.sent.contains(&silent));
+
+        rig.send(PluginEngineCommand::UnloadPlugin {
+            plugin_name: "modem".to_string(),
+        });
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                stopped: true,
+            })
         );
     }
 
@@ -1763,16 +2358,16 @@ local test = scope.test
 local M = {}
 
 function M.test_invalid()
-    local lines, err = scope.serial.send_and_wait("AT", { expected = "(", retries = 3, retry_interval = 60000 })
-    test.assert_eq(lines, nil)
-    test.assert(err:find("invalid expected pattern"), err)
+    local ok, err = pcall(scope.serial.send_and_wait, "AT", { expected = "+CSQ", retries = 3, retry_interval = 60000 })
+    test.assert(not ok)
+    test.assert_eq(err, ':send_and_wait: invalid expected pattern "+CSQ": repetition operator missing expression')
 end
 
 return M
 "#;
 
     #[test]
-    fn a_call_with_an_invalid_pattern_fails_without_retries() {
+    fn an_invalid_pattern_raises_at_once_without_retries() {
         let mut rig = Rig::new("invalid-pattern");
         rig.load("modem", INVALID_PATTERN_PLUGIN);
 
@@ -1789,5 +2384,360 @@ return M
             rig.seen
         );
         assert!(rig.sent.is_empty(), "{:?}", rig.sent);
+    }
+
+    const DISCONNECTED_PLUGIN: &str = r#"
+local scope = require("scope")
+local test = scope.test
+
+local M = {}
+
+function M.test_disconnected()
+    test.assert_eq({ scope.serial.send_and_wait("AT", "OK", 60000) }, { nil, "disconnected" })
+    test.assert_eq({ scope.serial.recv({ timeout_ms = 60000 }) }, { "disconnected", {} })
+end
+
+return M
+"#;
+
+    #[test]
+    fn a_call_fails_at_once_while_the_interface_is_disconnected() {
+        let mut rig = Rig::with_link("disconnected", SerialMode::Reconnecting);
+        rig.load("modem", DISCONNECTED_PLUGIN);
+
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed");
+
+        assert!(
+            rig.seen
+                .iter()
+                .any(|line| line.contains("The interface is not connected")),
+            "{:#?}",
+            rig.seen
+        );
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] [1/1] disconnected: pass",
+                "[modem:test] 1 passed, 0 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+        assert!(rig.sent.is_empty(), "{:?}", rig.sent);
+    }
+
+    const LOOP_PLUGIN: &str = r#"
+local scope = require("scope")
+
+local M = { config = { send_prefix = "modem at" } }
+
+function M.test_loop()
+    while true do end
+end
+
+function M.test_wait()
+    scope.serial.send_and_wait("AT+SILENT", "OK", 60000)
+end
+
+function M.test_next() end
+
+return M
+"#;
+
+    fn loop_plugin(test_timeout: Option<u64>) -> String {
+        match test_timeout {
+            Some(ms) => LOOP_PLUGIN.replace(
+                "send_prefix = \"modem at\"",
+                &format!("send_prefix = \"modem at\", test_timeout = {ms}"),
+            ),
+            None => LOOP_PLUGIN.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_timeout_ends_an_endless_loop_and_a_long_wait() {
+        let mut rig = Rig::new("test-timeout");
+        rig.load("modem", &loop_plugin(Some(200)));
+
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed");
+
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] loop: the test ran past config.test_timeout (200 ms)",
+                "[modem:test] [1/3] loop: fail",
+                "[modem:test] wait: 11: the test ran past config.test_timeout (200 ms)",
+                "[modem:test] [2/3] wait: fail",
+                "[modem:test] [3/3] next: pass",
+                "[modem:test] 1 passed, 2 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    const SLEEP_PLUGIN: &str = r#"
+local scope = require("scope")
+local M = { config = { test_timeout = TIMEOUT } }
+
+function M.test_sleep()
+    scope.sys.sleep_ms(60000)
+end
+
+function M.test_next()
+end
+
+return M
+"#;
+
+    #[test]
+    fn test_timeout_ends_a_long_sleep() {
+        let mut rig = Rig::new("sleep-timeout");
+        rig.load("modem", &SLEEP_PLUGIN.replace("TIMEOUT", "200"));
+
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed");
+
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] sleep: 6: the test ran past config.test_timeout (200 ms)",
+                "[modem:test] [1/2] sleep: fail",
+                "[modem:test] [2/2] next: pass",
+                "[modem:test] 1 passed, 1 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn test_stop_ends_a_long_sleep() {
+        let mut rig = Rig::new("sleep-stop");
+        rig.load("modem", &SLEEP_PLUGIN.replace("TIMEOUT", "nil"));
+
+        rig.test(&["modem"]);
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+        rig.wait_for_log("skipped");
+
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] sleep: 6: the suite was stopped by !test stop",
+                "[modem:test] [1/2] sleep: skip",
+                "[modem:test] the suite was stopped by !test stop",
+                "[modem:test] 0 passed, 0 failed, 2 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn test_stop_ends_a_suite_stuck_in_an_endless_loop() {
+        let mut rig = Rig::new("test-stop");
+        rig.load("modem", &loop_plugin(None));
+
+        rig.test(&["modem"]);
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+        rig.wait_for_log("skipped");
+
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] loop: the suite was stopped by !test stop",
+                "[modem:test] [1/3] loop: skip",
+                "[modem:test] the suite was stopped by !test stop",
+                "[modem:test] 0 passed, 0 failed, 3 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn exiting_ends_a_suite_stuck_in_an_endless_loop() {
+        let mut rig = Rig::new("exit-loop");
+        rig.load("modem", &loop_plugin(None));
+        rig.test(&["modem"]);
+        std::thread::sleep(Duration::from_millis(100));
+
+        rig.interrupt.exiting.store(true, Ordering::Relaxed);
+        let (done, exited) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(rig);
+            let _ = done.send(());
+        });
+
+        assert!(
+            exited.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the plugin engine did not exit"
+        );
+    }
+
+    const ONE_TEST: &str = "local M = {}\nfunction M.test_one() end\nreturn M\n";
+    const TWO_TESTS: &str =
+        "local M = {}\nfunction M.test_one() end\nfunction M.test_two() end\nreturn M\n";
+
+    #[test]
+    fn a_reload_that_fails_keeps_the_loaded_version() {
+        let mut rig = Rig::new("reload-fails");
+        rig.load("modem", ONE_TEST);
+        let source = rig.tmp.path().join("modem.lua");
+        fs::write(&source, "local M = {\nfunction M.test_one() end\n").unwrap();
+
+        rig.send(PluginEngineCommand::LoadPlugin {
+            filepath: source.to_str().unwrap().to_string(),
+        });
+        rig.wait_for_log("was not reloaded");
+        rig.test(&["modem"]);
+        rig.wait_for_log("passed");
+
+        assert!(
+            rig.seen.iter().any(|line| line.starts_with(
+                "[test] Plugin \"modem\" was not reloaded, the loaded version keeps running: syntax error: modem.lua:"
+            )),
+            "{:#?}",
+            rig.seen
+        );
+        assert_eq!(
+            rig.report("[modem:test]"),
+            [
+                "[modem:test] [1/1] one: pass",
+                "[modem:test] 1 passed, 0 failed, 0 skipped"
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn loading_a_loaded_plugin_from_another_file_reloads_that_file() {
+        let mut rig = Rig::new("reload-path");
+        rig.load("modem", ONE_TEST);
+        let other = rig.tmp.path().join("suites");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("modem.lua"), TWO_TESTS).unwrap();
+
+        rig.send(PluginEngineCommand::LoadPlugin {
+            filepath: other.join("modem.lua").to_str().unwrap().to_string(),
+        });
+        rig.wait_for_log("Plugin \"modem\" reloaded");
+        rig.test(&[]);
+        rig.wait_for_log("Test suites:");
+
+        assert!(
+            rig.seen
+                .iter()
+                .any(|line| line
+                    == "[test] Test suites: modem (2 tests). Run one with !test <plugin>"),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_returns_no_table_is_explained() {
+        let mut rig = Rig::new("no-return");
+        let source = rig.tmp.path().join("noreturn.lua");
+        fs::write(&source, "local M = {}\nfunction M.test_one() end\n").unwrap();
+
+        rig.send(PluginEngineCommand::LoadPlugin {
+            filepath: source.to_str().unwrap().to_string(),
+        });
+        rig.wait_for_log("must return its table");
+
+        assert!(
+            rig.seen.iter().any(|line| line
+                == "[test] noreturn.lua: the plugin must return its table (is \"return M\" missing at the end?)"),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn a_missing_plugin_file_names_the_directory_it_was_looked_for_in() {
+        let mut rig = Rig::new("missing-file");
+
+        rig.send(PluginEngineCommand::LoadPlugin {
+            filepath: "missing_plugin_251.lua".to_string(),
+        });
+        rig.wait_for_log("not found");
+
+        assert!(
+            rig.seen.iter().any(|line| line
+                .starts_with("[test] File \"missing_plugin_251.lua\" not found (relative to ")),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    const SLOW_SUITE: &str = r#"
+local scope = require("scope")
+local M = {}
+function M.test_slow() scope.sys.sleep_ms(200) end
+function M.test_quick() end
+return M
+"#;
+
+    #[test]
+    fn suites_of_two_plugins_run_one_after_the_other() {
+        let mut rig = Rig::new("suite-queue");
+        rig.load("first", SLOW_SUITE);
+        rig.load("second", SLOW_SUITE);
+
+        rig.test(&["first"]);
+        rig.test(&["second"]);
+        rig.wait_until("both summaries", |rig| {
+            rig.seen
+                .iter()
+                .filter(|line| line.contains(" passed, "))
+                .count()
+                == 2
+        });
+
+        let reports = rig
+            .seen
+            .iter()
+            .filter(|line| line.contains(":test]") || line.contains("queued"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports,
+            [
+                "[test] Test suite of \"second\" queued: it runs after the one of \"first\"",
+                "[first:test] [1/2] slow: pass",
+                "[first:test] [2/2] quick: pass",
+                "[first:test] 2 passed, 0 failed, 0 skipped",
+                "[second:test] [1/2] slow: pass",
+                "[second:test] [2/2] quick: pass",
+                "[second:test] 2 passed, 0 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn plugin_list_names_the_loaded_plugins_too() {
+        let mut rig = Rig::new("plugin-list");
+        rig.load("modem", ONE_TEST);
+
+        rig.send(PluginEngineCommand::ListInstalledPlugins);
+        rig.wait_for_log("No plugins installed");
+
+        assert!(
+            rig.seen
+                .iter()
+                .any(|line| line == "[test] Loaded plugins: modem"),
+            "{:#?}",
+            rig.seen
+        );
     }
 }

@@ -7,22 +7,30 @@ use crate::{
 
 use super::{
     bridge::PluginMethodCallGate,
+    line_waiter::WaitError,
     messages::{PluginInternalRequest, PluginMethodMessage, PluginRequest, PluginResponse},
     shell::Shell,
 };
-use mlua::{Function, IntoLuaMulti, Lua, Table, Thread, Value};
+use mlua::{Function, HookTriggers, IntoLuaMulti, Lua, Table, Thread, Value};
 use regex::Regex;
 use std::{rc::Rc, sync::Arc};
 
+/// Why the coroutine must stop now, checked between Lua instructions.
+pub type Interrupt = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// How often a test suite's `sys.sleep_ms` checks whether it was stopped.
+const SLEEP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// How the coroutine running a method call enters the plugin.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Entry {
     /// `M.<fn_name>(args)`
     Args,
     /// `M.<fn_name>(table.unpack(args))`
     Unpack,
-    /// The test runner of `scope.lua`, over the `test_*` names in the args.
-    TestSuite,
+    /// The test runner of `scope.lua`, over the `test_*` names in the args,
+    /// interruptible even inside Lua code that never yields.
+    TestSuite(Interrupt),
 }
 
 pub struct PluginMethodCallArgs<T> {
@@ -42,6 +50,8 @@ pub struct PluginMethodCall {
     gate: PluginMethodCallGate,
     #[allow(unused)]
     logger: Logger,
+    /// Set for a test suite, whose `sys.sleep_ms` the interrupt also ends.
+    interrupt: Option<Interrupt>,
 }
 
 impl PluginMethodCall {
@@ -66,6 +76,10 @@ impl PluginMethodCall {
             id,
             gate,
             logger: logger.clone(),
+            interrupt: match &entry {
+                Entry::TestSuite(interrupt) => Some(interrupt.clone()),
+                Entry::Args | Entry::Unpack => None,
+            },
         };
 
         tokio::task::spawn_local(async move {
@@ -91,7 +105,7 @@ impl PluginMethodCall {
     ) -> Result<(), String> {
         let plugin_table: Table = lua.globals().get("M").unwrap();
 
-        if !matches!(entry, Entry::TestSuite)
+        if !matches!(entry, Entry::TestSuite(_))
             && plugin_table
                 .get::<_, Function>(self.fn_name.as_str())
                 .is_err()
@@ -102,13 +116,24 @@ impl PluginMethodCall {
         let thread_code = match entry {
             Entry::Args => format!(include_str!("thread.lua"), self.fn_name),
             Entry::Unpack => format!(include_str!("unpack.lua"), self.fn_name),
-            Entry::TestSuite => include_str!("suite.lua").to_string(),
+            Entry::TestSuite(_) => include_str!("suite.lua").to_string(),
         };
         let thread: Thread = lua
             .load(thread_code)
             .eval_async()
             .await
             .map_err(|err| err.to_string())?;
+
+        if let Entry::TestSuite(interrupt) = &entry {
+            let interrupt = interrupt.clone();
+            thread.set_hook(
+                HookTriggers::new().every_nth_instruction(10_000),
+                move |_, _| match interrupt() {
+                    Some(reason) => Err(mlua::Error::external(reason)),
+                    None => Ok(()),
+                },
+            );
+        }
 
         let Some(mut table) = self.call_fn_inner(lua, &thread, initial_args).await? else {
             return Ok(());
@@ -178,8 +203,22 @@ impl PluginMethodCall {
     async fn handle_internal_plugin_request(&self, req: PluginInternalRequest) -> PluginResponse {
         match req {
             PluginInternalRequest::SysSleep { time } => {
-                tokio::time::sleep(time).await;
-                PluginResponse::SysSleep
+                let Some(interrupt) = &self.interrupt else {
+                    tokio::time::sleep(time).await;
+                    return PluginResponse::SysSleep;
+                };
+
+                let wake_at = tokio::time::Instant::now() + time;
+                loop {
+                    if let Some(reason) = interrupt() {
+                        return PluginResponse::Raise(reason);
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= wake_at {
+                        return PluginResponse::SysSleep;
+                    }
+                    tokio::time::sleep((wake_at - now).min(SLEEP_SLICE)).await;
+                }
             }
             PluginInternalRequest::ReLiteral { string } => {
                 let special_chars = "/.*+?|[](){}\\";
@@ -238,9 +277,14 @@ impl PluginMethodCall {
     /// `scope.lua` raises it as a Lua error at the call, where `pcall` (a test
     /// suite's included) can catch it.
     fn rejected<'a>(lua: &'a Lua, req_id: &str, err: String) -> Result<Table<'a>, String> {
+        Self::raise(lua, format!("{req_id}: {err}"))
+    }
+
+    /// The value that makes `request()` in `scope.lua` raise `message`.
+    fn raise(lua: &Lua, message: String) -> Result<Table<'_>, String> {
         let table = lua.create_table().map_err(|err| err.to_string())?;
         table
-            .set("__error", format!("{req_id}: {err}"))
+            .set("__error", message)
             .map_err(|err| err.to_string())?;
 
         Ok(table)
@@ -252,6 +296,13 @@ impl PluginMethodCall {
         match rsp {
             PluginResponse::Unloaded => {
                 return Err("Stopped: the plugin was unloaded".to_string());
+            }
+            PluginResponse::Raise(message) => return Self::raise(lua, message),
+            PluginResponse::TestBegin => {}
+            PluginResponse::TestResult { stopping } => {
+                table
+                    .set("stopping", stopping)
+                    .map_err(|err| err.to_string())?;
             }
             PluginResponse::Log
             | PluginResponse::SerialSend
@@ -330,6 +381,9 @@ impl PluginMethodCall {
                 table
                     .set("matched", matched)
                     .map_err(|err| err.to_string())?;
+            }
+            PluginResponse::SendAndWait(Err(WaitError::Rejected(reason))) => {
+                return Self::rejected(lua, ":send_and_wait", reason);
             }
             PluginResponse::SendAndWait(Err(err)) => {
                 table

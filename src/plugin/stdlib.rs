@@ -80,13 +80,18 @@ mod tests {
 
         function drive(fn, responses, ...)
             responses = responses or {}
-            local requests, logs = {}, {}
+            local requests, logs, reports = {}, {}, {}
             local co = coroutine.create(fn)
             local resumed = table.pack(coroutine.resume(co, ...))
             while true do
                 if not resumed[1] then error(resumed[2], 0) end
                 if coroutine.status(co) == "dead" then
-                    return { requests = requests, logs = logs, results = { table.unpack(resumed, 2, resumed.n) } }
+                    return {
+                        requests = requests,
+                        logs = logs,
+                        reports = reports,
+                        results = { table.unpack(resumed, 2, resumed.n) },
+                    }
                 end
                 local req = resumed[2]
                 local id = req[1]
@@ -95,6 +100,11 @@ mod tests {
                     table.insert(logs, id:sub(6) .. ": " .. tostring(req[2]))
                 elseif id == ":re.match" then
                     rsp = { is_match = rust_is_match(req[2], req[3]) }
+                elseif id == ":test.begin" and not responses[id] then
+                    rsp = {}
+                elseif id == ":test.result" and not responses[id] then
+                    table.insert(reports, req[3])
+                    rsp = { stopping = false }
                 else
                     table.insert(requests, req)
                     assert(responses[id], "unexpected request " .. id)
@@ -211,6 +221,7 @@ mod tests {
                 line_ending = "\r\n",
                 send_quoted = false,
                 ignore_echo = true,
+                sync_on_echo = true,
                 ignore_msg = {},
                 strip_msg = {},
                 retries = 0,
@@ -266,6 +277,8 @@ mod tests {
                 ignore = { "uart.*" },
                 strip = {},
                 echo = { "modem at AT+COPS?", "AT+COPS?" },
+                ignore_echo = true,
+                sync_on_echo = true,
             })
             expect_eq(out.results, { { "+COPS: 0,0,\"TIM\",7" }, "OK" })
         "#);
@@ -542,7 +555,7 @@ mod tests {
                 ok = 1, fail = 1, skip = 1, total = 3,
                 tests = {
                     { name = "one", result = "pass" },
-                    { name = "two", result = "fail" },
+                    { name = "two", result = "fail", message = "13: assertion failed" },
                     { name = "three", result = "skip" },
                 },
             })
@@ -640,7 +653,8 @@ mod tests {
 
             expect_eq(RAN, nil)
             expect_eq(RESULTS.fail, 1)
-            expect_eq(out.logs, { "error: setup_suite: no modem" })
+            expect_eq(RESULTS.tests[1].message, "not run: setup_suite failed")
+            expect_eq(out.logs, { "error: setup_suite failed, so no test ran: no modem" })
         "#);
     }
 
@@ -658,7 +672,102 @@ mod tests {
 
             local out = drive(scope.test._run_suite, {}, plugin, { "test_one", "test_two" })
 
-            expect_eq(out.logs, { "success: 0 passed, 0 failed, 2 skipped" })
+            expect_eq(out.logs, {
+                "warning: setup_suite skipped the suite",
+                "success: 0 passed, 0 failed, 2 skipped",
+            })
+        "#);
+    }
+
+    #[test]
+    fn stopping_a_suite_skips_the_tests_left_and_still_tears_it_down() {
+        run(r#"
+            local plugin = load_plugin([[
+                local M = {}
+                function M.test_one() end
+                function M.test_two() error("stopped mid-test") end
+                function M.test_three() RAN_THREE = true end
+                function M.teardown_test() end
+                function M.teardown_suite(results) RESULTS = results end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {
+                [":test.result"] = function(req) return { stopping = req[2] == 2 } end,
+            }, plugin, { "test_one", "test_two", "test_three" })
+
+            expect_eq(RAN_THREE, nil)
+            expect_eq({ RESULTS.ok, RESULTS.fail, RESULTS.skip }, { 1, 0, 2 })
+            expect_eq(RESULTS.tests[2].message, "stopped by !test stop")
+            expect_eq(RESULTS.tests[3].message, "not run: the suite was stopped")
+            expect_eq(out.logs[#out.logs], "warning: the suite was stopped by !test stop")
+        "#);
+    }
+
+    #[test]
+    fn a_suite_reports_each_test_and_starts_its_timeout() {
+        run(r#"
+            local plugin = load_plugin([[
+                local test = require("scope").test
+                local M = { config = { test_timeout = 500 } }
+                function M.test_one() end
+                function M.test_two() test.skip() end
+                function M.teardown_test() end
+                function M.teardown_suite() end
+                return M
+            ]])
+
+            local timeouts = {}
+            local out = drive(scope.test._run_suite, {
+                [":test.begin"] = function(req)
+                    table.insert(timeouts, req[3])
+                    return {}
+                end,
+            }, plugin, { "test_one", "test_two" })
+
+            expect_eq(timeouts, { 500, 500 })
+            expect_eq(out.reports, { "pass", "skip" })
+        "#);
+    }
+
+    #[test]
+    fn a_failure_in_a_helper_names_the_test_line_too() {
+        run(r#"
+            local plugin = load_plugin([[
+                local test = require("scope").test
+                local M = {}
+                local function expect_ok(value)
+                    test.assert_eq(value, "OK")
+                end
+                function M.test_reply()
+                    expect_ok("ERROR")
+                end
+                function M.teardown_test() end
+                function M.teardown_suite() end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {}, plugin, { "test_reply" })
+
+            expect_eq(out.logs, { 'error: reply: 4 (called from 7): expected "OK", got "ERROR"' })
+        "#);
+    }
+
+    #[test]
+    fn an_unknown_config_key_is_warned_about_at_the_start_of_the_suite() {
+        run(r#"
+            local plugin = load_plugin([[
+                local M = { config = { defualt_timeout = 200 } }
+                function M.test_one() end
+                function M.teardown_test() end
+                function M.teardown_suite() end
+                return M
+            ]])
+
+            expect_eq(scope._unknown_config_keys(plugin), { "defualt_timeout" })
+
+            local out = drive(scope.test._run_suite, {}, plugin, { "test_one" })
+            expect_eq(out.logs, { "warning: scope does not know M.config.defualt_timeout; check the spelling" })
         "#);
     }
 
@@ -829,6 +938,15 @@ mod tests {
 
             local ok, err = pcall(at.decode, { "+COPS: 0" }, "OK")
             assert(not ok and err:find('cmd must be the AT command sent %(e.g. "AT%+CIMI"%), not OK'), err)
+
+            ok, err = pcall(at.decode, nil, "timeout")
+            assert(not ok and err:find("there is no response to decode %(send_and_wait failed: timeout%)"), err)
+
+            expect_eq({ at.decode({ "+CEREG: 1", "+CSQ: 20,99" }) },
+                { nil, "the response mixes +CEREG and +CSQ lines (an unsolicited one?); pass the command sent as cmd" })
+            expect_eq(at.decode({ "+CEREG: 1", "+CSQ: 20,99" }, "AT+CSQ").rssi, 20)
+            expect_eq({ at.decode({ "724041234567890" }) },
+                { nil, "no +NAME: line in the response; pass the command sent as cmd to decode a response without a prefix (e.g. AT+CIMI)" })
         "#);
     }
 

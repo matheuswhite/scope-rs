@@ -19,6 +19,7 @@ local CONFIG_DEFAULTS = {
     line_ending = "\r\n",
     send_quoted = false,
     ignore_echo = true,
+    sync_on_echo = true,
     ignore_msg = {},
     strip_msg = {},
     retries = 0,
@@ -33,6 +34,7 @@ local WAIT_OPTIONS = {
     ignore_msg = "ignore_msg",
     strip_msg = "strip_msg",
     ignore_echo = "ignore_echo",
+    sync_on_echo = "sync_on_echo",
     send_prefix = "send_prefix",
     send_quoted = "send_quoted",
     line_ending = "line_ending",
@@ -40,6 +42,25 @@ local WAIT_OPTIONS = {
     retry_interval = "retry_interval",
     retry_pattern = "retry_pattern",
 }
+
+-- The keys of M.config without a default: unset means "none".
+local OPTIONAL_CONFIG = { error_pattern = true, send_prefix = true, retry_pattern = true, test_timeout = true }
+
+function M._unknown_config_keys(plugin)
+    local unknown = {}
+    if type(plugin) ~= "table" or type(plugin.config) ~= "table" then
+        return unknown
+    end
+
+    for key in pairs(plugin.config) do
+        if CONFIG_DEFAULTS[key] == nil and not OPTIONAL_CONFIG[key] then
+            table.insert(unknown, tostring(key))
+        end
+    end
+    table.sort(unknown)
+
+    return unknown
+end
 
 function M._init_config(plugin)
     if plugin.config == nil then
@@ -293,7 +314,9 @@ local function send_and_wait(interface, msg, expected, timeout_ms)
         error_pattern = o.error_pattern,
         ignore = o.ignore_msg,
         strip = o.strip_msg,
-        echo = o.ignore_echo and { text, payload } or {},
+        echo = { text, payload },
+        ignore_echo = o.ignore_echo and true or false,
+        sync_on_echo = o.sync_on_echo and true or false,
     }
 
     local err
@@ -449,16 +472,33 @@ Signal.__tostring = function(signal)
     end
 
     if signal.line then
-        return signal.line .. ": " .. signal.msg
+        local from = signal.from and #signal.from > 0 and (" (called from " .. table.concat(signal.from, ", ") .. ")") or ""
+        return signal.line .. from .. ": " .. signal.msg
     end
 
     return signal.msg
 end
 
--- Level 4 is the test's line only when an assert function calls fail directly.
+-- Level 4 is the caller of the assert function, when it calls fail directly;
+-- the levels above it in the same chunk are the helpers' callers.
 local function fail(msg)
-    local _, where = pcall(error, "", 4)
-    error(setmetatable({ kind = "fail", msg = msg, line = where:match(":(%d+): $") }, Signal), 0)
+    local lines, chunk = {}, nil
+    for level = 4, 24 do
+        local _, where = pcall(error, "", level)
+        local name, line = where:match("^(.*):(%d+): $")
+        if line == nil or (chunk ~= nil and name ~= chunk) then
+            break
+        end
+        chunk = name
+        table.insert(lines, line)
+    end
+
+    error(setmetatable({
+        kind = "fail",
+        msg = msg,
+        line = lines[1],
+        from = { table.unpack(lines, 2) },
+    }, Signal), 0)
 end
 
 local function repr(value, depth)
@@ -583,7 +623,9 @@ local function describe(err)
         return tostring(err)
     end
 
-    return (tostring(err):gsub('^%[string ".-"%]:', ""))
+    -- A plugin's chunk is named after its file, e.g. "modem.lua:12: ...".
+    local text = tostring(err):gsub("\nstack traceback:.*$", ""):gsub('^%[string ".-"%]:', "")
+    return (text:gsub("^[^:/\\]+%.lua:(%d+:)", "%1"))
 end
 
 local function report(name, result, err)
@@ -592,6 +634,16 @@ local function report(name, result, err)
     elseif result == "skip" and err.msg ~= nil then
         M.log.warning(name .. ": " .. describe(err))
     end
+end
+
+--- What a test's entry in `results.tests` says about its result.
+local function reason(result, err)
+    if result == "fail" then
+        return describe(err)
+    elseif result == "skip" then
+        return err.msg
+    end
+    return nil
 end
 
 local function default_teardown_test(index, total, name, result)
@@ -628,7 +680,13 @@ local function run_test(plugin, fn_name, name, fixture, setup_test)
     local result = result_of(ok, err)
     report(label, result, err)
 
-    return result
+    return result, reason(result, err)
+end
+
+local function check_test_timeout(timeout)
+    if timeout ~= nil and not is_whole(timeout) then
+        error("config.test_timeout must be a whole number of milliseconds", 0)
+    end
 end
 
 function M.test._run_suite(plugin, tests)
@@ -640,20 +698,46 @@ function M.test._run_suite(plugin, tests)
     local results = { ok = 0, fail = 0, skip = 0, total = #tests, tests = {} }
 
     local ok, fixture = pcall(setup_suite)
-    local suite_result
+    local suite_result, suite_reason
     if not ok then
         suite_result = result_of(ok, fixture)
-        report("setup_suite", suite_result, fixture)
+        if suite_result == "fail" then
+            suite_reason = "not run: setup_suite failed"
+            M.log.error("setup_suite failed, so no test ran: " .. describe(fixture))
+        else
+            suite_reason = "not run: setup_suite skipped the suite"
+            M.log.warning("setup_suite skipped the suite" .. (fixture.msg and (": " .. fixture.msg) or ""))
+        end
         fixture = nil
     end
 
+    local unknown = M._unknown_config_keys(plugin)
+    if #unknown > 0 then
+        M.log.warning("scope does not know M.config." .. table.concat(unknown, ", M.config.") .. "; check the spelling")
+    end
+
+    local stopped = false
     for index, fn_name in ipairs(tests) do
         local name = (fn_name:gsub("^test_", ""))
-        local result = suite_result
+        local result, message = suite_result, suite_reason
 
-        if result == nil then
-            result = run_test(plugin, fn_name, name, fixture, setup_test)
+        if stopped then
+            result, message = "skip", "not run: the suite was stopped"
+        elseif result == nil then
+            local timeout = plugin.config and plugin.config.test_timeout
+            check_test_timeout(timeout)
+            request({ ":test.begin", index, timeout })
+            result, message = run_test(plugin, fn_name, name, fixture, setup_test)
+        end
 
+        if request({ ":test.result", index, result }).stopping and not stopped then
+            stopped = true
+            if result ~= "pass" and suite_result == nil then
+                result, message = "skip", "stopped by !test stop"
+            end
+        end
+
+        if suite_result == nil and message ~= "not run: the suite was stopped" then
             local td_ok, td_err = pcall(teardown_test, index, #tests, name, result, fixture)
             if not td_ok then
                 M.log.error(name .. " (teardown_test): " .. describe(td_err))
@@ -662,7 +746,11 @@ function M.test._run_suite(plugin, tests)
 
         local key = result == "pass" and "ok" or result
         results[key] = results[key] + 1
-        table.insert(results.tests, { name = name, result = result })
+        table.insert(results.tests, { name = name, result = result, message = message })
+    end
+
+    if stopped then
+        M.log.warning("the suite was stopped by !test stop")
     end
 
     local td_ok, td_err = pcall(teardown_suite, results, fixture)

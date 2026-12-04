@@ -33,7 +33,7 @@ use crate::infra::{
 use crate::inputs::inputs_task::InputsShared;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::style::Color;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::{
     Arc, RwLock,
     mpsc::{Receiver, Sender},
@@ -93,6 +93,8 @@ fn run_headless(
     // driven purely over pipes (no controlling terminal), there is nothing to
     // set raw — skip it instead of aborting, so an AI can bridge over stdio.
     let raw_mode = enable_raw_mode().is_ok();
+    // A pipe or a file (a CI log) gets plain text: no colors, no prompt.
+    let ansi = io::stdout().is_terminal();
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
@@ -129,7 +131,9 @@ fn run_headless(
             // On return from command mode, wipe the prompt line and flush the
             // output that was held back while it was up.
             if !prev_raw {
-                let _ = write!(out, "\r\x1b[2K");
+                if ansi {
+                    let _ = write!(out, "\r\x1b[2K");
+                }
                 if !held.is_empty() {
                     let _ = out.write_all(&held);
                     held.clear();
@@ -144,7 +148,7 @@ fn run_headless(
             }
             while let Ok(log) = private.logger_receiver.try_recv() {
                 if level_visible(log.level, private.system_log_level) {
-                    write_log(&mut out, &log);
+                    write_log(&mut out, &log, ansi);
                     wrote = true;
                 }
             }
@@ -164,7 +168,7 @@ fn run_headless(
             }
             while let Ok(log) = private.logger_receiver.try_recv() {
                 if level_visible(log.level, private.system_log_level) {
-                    hold_log(&mut held, &log);
+                    hold_log(&mut held, &log, ansi);
                 }
             }
 
@@ -177,7 +181,7 @@ fn run_headless(
                 prompt_dirty = true;
             }
 
-            if prompt_dirty {
+            if prompt_dirty && ansi {
                 // `> ` occupies columns 1-2 (1-based), so the first typed
                 // character sits at column 3; place the cursor at `3 + cursor`.
                 // The prompt never blanks — it blinks between inverted (the theme's
@@ -213,16 +217,21 @@ fn run_headless(
         }
     }
 
-    // Teardown. If we were mid-prompt (a `Ctrl+K` `Ctrl+Q` quit), clear it and
-    // flush anything held; then leave the cursor on a fresh line and restore
-    // cooked mode.
-    if !prev_raw {
+    // A `Ctrl+K` `Ctrl+Q` quit leaves the prompt up.
+    if !prev_raw && ansi {
         let _ = write!(out, "\r\x1b[2K");
-        if !held.is_empty() {
-            let _ = out.write_all(&held);
+    }
+    let _ = out.write_all(&held);
+    // A `--test` run quits right after its last log, often why the run failed.
+    while let Ok(msg) = private.rx.try_recv() {
+        let _ = out.write_all(&msg.message);
+    }
+    while let Ok(log) = private.logger_receiver.try_recv() {
+        if level_visible(log.level, private.system_log_level) {
+            write_log(&mut out, &log, ansi);
         }
     }
-    let _ = write!(out, "\r\n");
+    let _ = write!(out, "{}", if ansi { "\r\n" } else { "\n" });
     let _ = out.flush();
     if raw_mode {
         let _ = disable_raw_mode();
@@ -254,16 +263,21 @@ fn colors_sgr(fg: Color, bg: Color) -> String {
     format!("\x1b[{};{}m", Palette::sgr_fg(fg), Palette::sgr_bg(bg))
 }
 
-fn write_log(out: &mut impl Write, log: &LogMessage) {
-    let _ = write!(out, "{}", log_sgr(log.level));
-    let _ = out.write_all(log.message.as_bytes());
-    let _ = write!(out, "\x1b[0m\r\n");
+fn write_log(out: &mut impl Write, log: &LogMessage, ansi: bool) {
+    let mut line = Vec::new();
+    hold_log(&mut line, log, ansi);
+    let _ = out.write_all(&line);
 }
 
-fn hold_log(held: &mut Vec<u8>, log: &LogMessage) {
-    held.extend_from_slice(log_sgr(log.level).as_bytes());
-    held.extend_from_slice(log.message.as_bytes());
-    held.extend_from_slice(b"\x1b[0m\r\n");
+fn hold_log(held: &mut Vec<u8>, log: &LogMessage, ansi: bool) {
+    if ansi {
+        held.extend_from_slice(log_sgr(log.level).as_bytes());
+        held.extend_from_slice(log.message.as_bytes());
+        held.extend_from_slice(b"\x1b[0m\r\n");
+    } else {
+        held.extend_from_slice(log.message.as_bytes());
+        held.push(b'\n');
+    }
 }
 
 #[cfg(test)]

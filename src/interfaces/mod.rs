@@ -62,3 +62,15 @@ impl InterfaceTask {
         )
     }
 }
+
+/// Whether the interface is still trying to connect, as opposed to connected
+/// or idle (started without a port, or disconnected by the user).
+pub fn is_trying_to_connect(shared: &crate::infra::task::Shared<InterfaceShared>) -> bool {
+    let shared = shared.read().expect("Cannot get interface lock for read");
+    match &*shared {
+        InterfaceShared::Serial(serial) => {
+            matches!(serial.mode, serial_if::SerialMode::Reconnecting)
+        }
+        InterfaceShared::Rtt(rtt) => matches!(rtt.mode, rtt_if::RttMode::Reconnecting),
+    }
+}

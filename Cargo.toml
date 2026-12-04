@@ -93,7 +93,7 @@ object = { version = "0.38", features = ["write"] }
 [target.'cfg(unix)'.dev-dependencies]
 portable-pty = "0.8"
 vt100 = "0.15"
-nix = { version = "0.29", features = ["term"] }
+nix = { version = "0.29", features = ["term", "process"] }
 
 # The profile that 'dist' will build with
 [profile.dist]
