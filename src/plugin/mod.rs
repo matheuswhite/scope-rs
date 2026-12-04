@@ -57,6 +57,38 @@ pub enum PluginUnloadMode {
     Reload,
 }
 
+/// Functions the engine or the test runner calls by name, so they are not
+/// commands: the lifecycle and event hooks, and the suite's fixtures.
+const HOOKS: &[&str] = &[
+    "on_load",
+    "on_unload",
+    "on_serial_connect",
+    "on_serial_disconnect",
+    "on_serial_send",
+    "on_serial_recv",
+    "on_serial_recv_byte",
+    "on_serial_recv_line",
+    "on_rtt_connect",
+    "on_rtt_disconnect",
+    "on_rtt_send",
+    "on_rtt_recv",
+    "on_rtt_recv_byte",
+    "on_rtt_recv_line",
+    "setup_suite",
+    "teardown_suite",
+    "setup_test",
+    "teardown_test",
+];
+
+fn is_hook(name: &str) -> bool {
+    HOOKS.contains(&name)
+}
+
+fn is_test(name: &str) -> bool {
+    name.strip_prefix(suite::TEST_PREFIX)
+        .is_some_and(|short| !short.is_empty())
+}
+
 impl Plugin {
     /// `source_filepath` is where the plugin came from — it is stored as the
     /// plugin's identity and re-read on reload. `load_filepath` is where the
@@ -137,25 +169,44 @@ impl Plugin {
         table.get::<_, Function>(fn_name).is_ok()
     }
 
-    /// The plugin's `test_*` functions, in the order they are defined.
-    pub fn tests(&self) -> Vec<String> {
+    /// The functions of the plugin table, in the order they are defined.
+    fn functions(&self) -> Vec<String> {
         let table: Table = self.lua.globals().get("M").unwrap();
-        let mut tests = table
+        let mut functions = table
             .pairs::<Value, Value>()
             .filter_map(Result::ok)
             .filter_map(|(key, value)| {
                 let (Value::String(key), Value::Function(function)) = (key, value) else {
                     return None;
                 };
-                let name = key.to_str().ok()?;
-                let short = name.strip_prefix(suite::TEST_PREFIX)?;
 
-                (!short.is_empty()).then(|| (function.info().line_defined, name.to_string()))
+                Some((function.info().line_defined, key.to_str().ok()?.to_string()))
             })
             .collect::<Vec<_>>();
-        tests.sort();
+        functions.sort();
 
-        tests.into_iter().map(|(_, name)| name).collect()
+        functions.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// The plugin's `test_*` functions, in the order they are defined.
+    pub fn tests(&self) -> Vec<String> {
+        self.functions()
+            .into_iter()
+            .filter(|name| {
+                name.strip_prefix(suite::TEST_PREFIX)
+                    .is_some_and(|short| !short.is_empty())
+            })
+            .collect()
+    }
+
+    /// The commands `!<plugin> <command>` can call, in the order they are
+    /// defined: the functions of the table that are neither hooks nor tests
+    /// (issue #276).
+    pub fn commands(&self) -> Vec<String> {
+        self.functions()
+            .into_iter()
+            .filter(|name| !is_hook(name) && !is_test(name))
+            .collect()
     }
 
     /// Whether the plugin asked, through `M.config.recv_as_string`, to get
@@ -406,6 +457,33 @@ mod tests {
         );
 
         assert_eq!(plugin.tests(), ["test_zeta", "test_alpha"]);
+    }
+
+    #[test]
+    fn commands_are_the_functions_that_are_neither_hooks_nor_tests() {
+        let plugin = plugin_from(
+            "commands",
+            "local M = {}\n\
+             function M.on_load() end\n\
+             function M.status() end\n\
+             function M.on_serial_recv_line() end\n\
+             function M.setup_suite() end\n\
+             function M.test_alpha() end\n\
+             function M.reboot() end\n\
+             function M.test_() end\n\
+             M.value = 3\n\
+             return M\n",
+        );
+
+        // `test_` alone is not a test (see `tests`), so it stays a command.
+        assert_eq!(plugin.commands(), ["status", "reboot", "test_"]);
+    }
+
+    #[test]
+    fn a_plugin_without_commands_lists_none() {
+        let plugin = plugin_from("bare", "return {}");
+
+        assert!(plugin.commands().is_empty());
     }
 
     #[test]

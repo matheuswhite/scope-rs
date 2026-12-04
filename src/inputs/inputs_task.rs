@@ -1,5 +1,6 @@
 use crate::graphics::special_char::{SpecialCharItem, ToSpecialChar};
 use crate::infra::tags::TagList;
+use crate::inputs::help;
 use crate::inputs::history::{AnyHistory, History, HistoryNavResult, PersistHistory};
 use crate::inputs::key_decode;
 use crate::inputs::key_encode;
@@ -1265,7 +1266,13 @@ impl InputsTask {
             return;
         };
 
+        if help::is_help_request(cmd_name, &command_line_split[1..]) {
+            Self::show_help(Some(cmd_name), private);
+            return;
+        }
+
         match cmd_name.as_str() {
+            "help" => Self::show_help(command_line_split.get(1).map(String::as_str), private),
             "serial" => {
                 if command_line_split.len() < 2 {
                     error!(
@@ -1529,6 +1536,31 @@ impl InputsTask {
                         options,
                     });
             }
+        }
+    }
+
+    /// `!help`: every command; `!help <name>`: one built-in command, or else
+    /// the commands of the loaded plugin of that name. A built-in wins over a
+    /// plugin of the same name, as it does when the command is run.
+    fn show_help(topic: Option<&str>, private: &InputsConnections) {
+        let Some(topic) = topic else {
+            for line in help::overview() {
+                info!(private.logger, "{}", line);
+            }
+            return;
+        };
+        let topic = topic.strip_prefix('!').unwrap_or(topic);
+
+        if let Some(command) = help::find(topic) {
+            for line in help::detail(command) {
+                info!(private.logger, "{}", line);
+            }
+        } else {
+            let _ = private
+                .plugin_engine_cmd_sender
+                .send(PluginEngineCommand::PluginHelp {
+                    plugin_name: topic.to_string(),
+                });
         }
     }
 
