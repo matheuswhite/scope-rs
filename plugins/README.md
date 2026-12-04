@@ -4,7 +4,7 @@ Welcome to plugin's development guide v1. This document is going to guide you to
 
 Ok, you already know what is a plugin, and now you may be wondering: **What I can do with plugins?**. With plugins, you can:
 
-- Simulate devices with automatic responses;
+- Simulate devices with automatic responses (see [Simulating a device](#simulating-a-device));
 - Build test suites to send messages and check responses, automatically;
 - Decode codified messages that coming from serial;
 - Execute terminal programs inside `Scope`;
@@ -1161,6 +1161,55 @@ end
 return M
 ```
 
+## Simulating a device
+
+The `sim` port has no device behind it: a plugin plays the device. Open it as any port, `scope serial sim 115200` or `!serial connect sim 115200`. It connects at once, and a suite talks to it through `serial.send_and_wait` as it would to the real device, so suites can be written and run without hardware, on every OS.
+
+Whatever `Scope` writes to the port (a line typed in the command bar, a plugin's `serial.send` or `send_and_wait`, a file sent with `!send_file`) reaches the `on_sim_recv(data)` of every loaded plugin, once per message written. `data` is a list of bytes, or a string with `config.recv_as_string`. The device answers with `sim.send(msg)`: `Scope` receives `msg` exactly as from a real port, so it is shown, split into lines for `on_serial_recv_line`, and matched by the waiting `send_and_wait`. `sim.send` only works on the `sim` port; elsewhere it logs a warning and sends nothing.
+
+A device that echoes what it gets, as a modem does with `ATE1`, sends the echo itself before its reply; with a device that doesn't, set `config.sync_on_echo = false` in the suite (see [send_and_wait](#serialsend_and_waitmsg-expected-timeout_ms)).
+
+[modem_sim.lua](modem_sim.lua) simulates the modem the [example suite](#example) expects:
+
+```lua
+local scope = require("scope")
+local sim = scope.sim
+
+local M = {
+    config = { recv_as_string = true },
+}
+
+-- What a modem registered on an LTE network answers, by command.
+local REPLIES = {
+    ["AT"] = "OK",
+    ["AT+CPIN?"] = "+CPIN: READY\r\n\r\nOK",
+    ["AT+CSQ"] = "+CSQ: 20,99\r\n\r\nOK",
+    -- ...
+}
+
+local received = ""
+
+-- A modem ends a command at the carriage return, and echoes it back (ATE1)
+-- before its reply.
+local function answer(cmd)
+    local reply = REPLIES[cmd:upper()] or "ERROR"
+    sim.send(cmd .. "\r\r\n" .. reply .. "\r\n")
+end
+
+function M.on_sim_recv(data)
+    received = received .. data
+    -- ... one answer per command ended by "\r"
+end
+
+return M
+```
+
+Run the suite against it, as a CI job would:
+
+```
+scope --headless --plugin modem_sim.lua --plugin auto_test.lua --test auto_test serial sim 115200
+```
+
 ## Codecs
 
 The `codec` table of the standard library encodes and decodes serial protocols.
@@ -1263,6 +1312,7 @@ Functions of the plugin table that `Scope` calls by name. All are optional.
 | `on_serial_connect(port, baud)` / `on_serial_disconnect(port, baud)` | when the serial port connects / disconnects; both arguments are strings |
 | `on_serial_recv_line(line)` / `on_serial_recv_byte(byte)` | for each received line / byte, see [Receiving data](#receiving-data) |
 | `on_serial_send(msg)` | for each message sent |
+| `on_sim_recv(data)` | for each message written to the `sim` port, see [Simulating a device](#simulating-a-device) |
 | `on_rtt_connect(target, channel)`, `on_rtt_disconnect(target, channel)`, `on_rtt_recv_line(line)`, `on_rtt_recv_byte(byte)`, `on_rtt_send(msg)` | the same, over [RTT](#rtt) |
 | `setup_suite`, `setup_test`, `teardown_test`, `teardown_suite` | around the tests, see [Tests](#tests) |
 | `test_<name>(fixture)` | by `!test`, see [Tests](#tests) |
@@ -1276,6 +1326,12 @@ Functions of the plugin table that `Scope` calls by name. All are optional.
 | `serial.send(msg)` | nothing; `msg` is a string or a list of bytes, see [Sending data](#sending-data) |
 | `serial.recv(opts)` | `err, data`: the next received message, waiting up to `opts.timeout_ms`; `err` is `nil`, `"timeout"` or `"disconnected"` |
 | `serial.send_and_wait(msg, expected, timeout_ms)` | `lines, matched`, or `nil, reason`, see [send_and_wait](#serialsend_and_waitmsg-expected-timeout_ms) |
+
+### sim
+
+| Function | Returns |
+| --- | --- |
+| `sim.send(msg)` | nothing; `msg` (a string or a list of bytes) is received from the `sim` port, see [Simulating a device](#simulating-a-device) |
 
 ### rtt
 

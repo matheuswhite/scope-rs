@@ -259,6 +259,12 @@ You can change the serial port and its baud rate while the tool is open. Type `!
 
 You can also set hardware/software flow control with `!serial flow <none|sw|hw>` (flow control applies to serial only). When you don't want to type the interface name, the generic `!connect` and `!disconnect` commands act on whichever interface is currently active.
 
+#### Virtual ports and the simulated device
+
+A pseudo-terminal works as a serial port, such as the one `socat` creates to put a script behind a virtual port (`socat PTY,link=/tmp/vserial,raw,echo=0 EXEC:./device.py`), or an emulator's UART (QEMU's `-serial pty`): `scope serial /tmp/vserial 115200`. A pseudo-terminal has no baud rate; on macOS it refuses one, so `Scope` opens it without and says so.
+
+With no device at all, open the `sim` port: `scope serial sim 115200`, or `!serial connect sim 115200`. A plugin plays the device: it gets what `Scope` sends in `on_sim_recv` and answers with `sim.send`, which `Scope` receives as from a real port. This runs a test suite with no hardware, on every OS: see [Simulating a device](plugins/README.md#simulating-a-device).
+
 #### RTT Interface
 
 Besides a serial port, `Scope` can talk to an embedded target over [RTT](https://wiki.segger.com/RTT) using [`probe-rs`](https://probe.rs/). Start it from the CLI with `scope rtt <target> <channel>` (for example `scope rtt STM32F303 0`).
@@ -402,7 +408,7 @@ Commands:
 
 | Command | Description |
 |---------|-------------|
-| `serial [<port>] [<baudrate>]` | Open a serial port (e.g. `scope serial COM3 115200`). |
+| `serial [<port>] [<baudrate>]` | Open a serial port (e.g. `scope serial COM3 115200`), or `sim`, a device simulated by a plugin (see [Virtual ports and the simulated device](#virtual-ports-and-the-simulated-device)). |
 | `rtt [<target>] [<channel>]` | Attach to an RTT target via `probe-rs` (e.g. `scope rtt STM32F303 0`). Options: `--elf <PATH>`, `--addr <ADDR>`, `--speed <KHZ>` — see [Finding the control block](#finding-the-control-block). |
 | `list [-v\|--verbose]` | List the available serial ports. |
 | `ble <name> <mtu>` | *(Not yet implemented.)* |
