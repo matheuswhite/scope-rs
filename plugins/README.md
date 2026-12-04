@@ -1074,6 +1074,14 @@ Four optional functions run around the tests:
 
 Without `teardown_test`/`teardown_suite`, `Scope` logs each result and a summary. A failing `setup_test` fails its test. An error in `teardown_test` is logged, but the test keeps its result. When `setup_suite` fails, no test runs: each one is counted as failed with the message `"not run: setup_suite failed"` (or skipped, with `"not run: setup_suite skipped the suite"`, when it calls `test.skip`), `teardown_test` is not called and `teardown_suite` still is.
 
+### The test panel
+
+While a suite runs, the TUI shows its progress in a panel at the top-right corner of the scrollback. The title counts the tests run (`123/300 modem`) and the bottom border counts the passes, failures and skips (`✓91 ✗23 ○9`). In between, each braille dot is one test, eight to a character: a character's dots are raised in gray until one of its tests runs, then only the dots of the tests that passed stay raised, in green. When the suite ends, the border turns green, or red if a test failed.
+
+Each plugin gets its own panel, stacked below the others, and a new run of the same plugin replaces its panel. A long suite wraps into rows that start with the number of their first test, and follows the running test. The mouse wheel over a panel scrolls its rows; scrolling back down to the running test follows it again. Clearing the screen (`Ctrl+L`) closes the panels of the suites that ended. The headless mode has no panel: it logs each result.
+
+[suite_demo.lua](suite_demo.lua) (4000 tests) and [suite_demo_mini.lua](suite_demo_mini.lua) fill the panel without a device: load both, then `!test suite_demo_mini` and `!test suite_demo`.
+
 ### Stopping a suite
 
 `!test stop` stops the running suite: the test being run ends and is counted as skipped with the message `"stopped by !test stop"` (unless it had passed), the tests after it are skipped with the message `"not run: the suite was stopped"`, and `teardown_suite` still runs. It works whatever the test is doing, waiting on `send_and_wait` or `sys.sleep_ms`, or looping in Lua. Suites waiting for their turn are dropped.
