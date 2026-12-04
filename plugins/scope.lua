@@ -2,6 +2,7 @@ local M = {
     fmt = {},
     log = {},
     serial = {},
+    sim = {},
     ble = {},
     sys = {},
     re = {},
@@ -218,6 +219,10 @@ end
 function M.serial.recv(opts)
     local res = request({ ":serial.recv", opts })
     return res.err, recv_data(res.data)
+end
+
+function M.sim.send(msg)
+    request({ ":sim.send", bytes_arg("sim.send", msg, 2) })
 end
 
 local function is_whole(value)

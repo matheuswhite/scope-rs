@@ -14,11 +14,6 @@
 //! These tests are Unix-only and spawn the built binary, so they are slower than
 //! the unit tests. Run them with:
 //!   cargo test --test tui_e2e
-//! The serial-RX test runs on Linux but is `#[ignore]`d on macOS: macOS sets the
-//! baud rate via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope
-//! can't open the virtual serial port there. On macOS run it explicitly (it will
-//! fail to connect) with:
-//!   cargo test --test tui_e2e -- --ignored
 
 #![cfg(unix)]
 
@@ -440,33 +435,17 @@ impl Tui {
         }
     }
 
-    /// Block until the TUI has finished its first render — the precondition for
-    /// injecting keystrokes — by waiting for the configured baud in the status bar.
-    ///
-    /// We deliberately do NOT wait for the "Connected at ..." serial log,
-    /// because whether it ever appears is platform-dependent: a PTY-backed port
-    /// connects on Linux but not on macOS, where setting the baud via the
-    /// IOSSIOSPEED ioctl fails with ENOTTY (the same limitation that gates the
-    /// macOS-only ignore on the RX test). The status bar is a portable,
-    /// connection-independent render signal. A live connection isn't needed here
-    /// anyway — the command bar parses and echoes input regardless of link
-    /// state, and the PTY buffers keystrokes so none are lost even if written
-    /// before crossterm starts reading.
+    /// Block until the first render by waiting for the baud in the status bar,
+    /// which (unlike `Connected at`) also shows for a port that never connects.
     fn wait_until_ready(&self) {
         self.wait_for("115200bps", READY);
     }
 
-    /// [`Self::wait_until_ready`], plus the start-up logs in the scrollback,
-    /// for tests that count its lines: `Connected at` on Linux, and on macOS,
-    /// where the port never connects, the "Not connected" of a typed line.
-    fn wait_until_settled(&mut self) {
+    /// [`Self::wait_until_ready`], plus the `Connected at` log, which lands
+    /// after the first render, for tests that count the scrollback's lines.
+    fn wait_until_settled(&self) {
         self.wait_until_ready();
-        if cfg!(target_os = "linux") {
-            self.wait_for("Connected at", READY);
-        } else {
-            self.send_line("settle");
-            self.wait_for("Not connected: messages are dropped", READY);
-        }
+        self.wait_for("Connected at", READY);
     }
 
     /// Headless counterpart of [`Self::wait_until_ready`]: press `Ctrl+K` until
@@ -1065,10 +1044,6 @@ fn scrollbar_thumb_reaches_both_ends() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn received_bytes_are_displayed() {
     let mut tui = Tui::start(&[]);
     tui.wait_until_ready();
@@ -1083,10 +1058,6 @@ fn received_bytes_are_displayed() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn ctrl_h_toggles_special_character_visibility() {
     let mut tui = Tui::start(&[]);
     tui.wait_until_ready();
@@ -1304,19 +1275,11 @@ fn recv_hooks_see_the_same_stream(headless: bool) {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn recv_hooks_in_the_tui() {
     recv_hooks_see_the_same_stream(false);
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn recv_hooks_in_headless() {
     recv_hooks_see_the_same_stream(true);
 }
@@ -1532,30 +1495,34 @@ fn a_message_sent_while_disconnected_is_dropped_with_one_warning() {
 /// job would: no terminal at all, stdin empty and stdout a pipe. Returns the
 /// exit code and stdout.
 fn run_ci_suite(plugin: &str, test: &str) -> (Option<i32>, String) {
+    run_ci(&[("ci", plugin)], test, &[])
+}
+
+/// [`run_ci_suite`] with every plugin of `plugins` (`name`, `lua_source`)
+/// loaded, and `serial_args` after `serial`.
+fn run_ci(plugins: &[(&str, &str)], test: &str, serial_args: &[&str]) -> (Option<i32>, String) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let suite = tmp.path().join("ci.lua");
-    std::fs::write(&suite, plugin).expect("write suite");
     let xdg = tmp.path().join("xdg");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scope"));
-    cmd.args([
-        "--headless",
-        "--plugin",
-        suite.to_str().unwrap(),
-        "--test",
-        test,
-        "serial",
-    ])
-    .current_dir(tmp.path())
-    .env("HOME", tmp.path())
-    .env("XDG_CONFIG_HOME", &xdg)
-    .env("XDG_DATA_HOME", xdg.join("data"))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.arg("--headless");
+    for (name, source) in plugins {
+        let path = tmp.path().join(format!("{name}.lua"));
+        std::fs::write(&path, source).expect("write plugin");
+        cmd.arg("--plugin").arg(path);
+    }
+    cmd.args(["--test", test, "serial"])
+        .args(serial_args)
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("XDG_DATA_HOME", xdg.join("data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // A new session has no controlling terminal, so scope cannot fall back
     // to /dev/tty for its keyboard, as on a CI runner.
     unsafe {
@@ -1610,6 +1577,52 @@ fn a_test_run_from_the_command_line_exits_with_the_suite_result() {
         stdout.contains("Test suite: 1 passed, 1 failed, 0 skipped"),
         "{stdout}"
     );
+}
+
+#[test]
+fn the_example_suite_passes_against_the_simulated_modem() {
+    let (code, stdout) = run_ci(
+        &[
+            ("modem_sim", include_str!("../plugins/modem_sim.lua")),
+            ("auto_test", include_str!("../plugins/auto_test.lua")),
+        ],
+        "auto_test",
+        &["sim", "115200"],
+    );
+
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("Connected at \"sim\" with 115200bps"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Test suite: 5 passed, 0 failed, 0 skipped"),
+        "{stdout}"
+    );
+}
+
+const SIM_ECHO: &str = r#"
+local scope = require("scope")
+local M = { config = { recv_as_string = true } }
+function M.on_sim_recv(data)
+    scope.sim.send("device got " .. data:gsub("[\r\n]", "") .. "\r\n")
+end
+return M
+"#;
+
+#[test]
+fn a_line_typed_on_the_sim_port_reaches_the_simulated_device() {
+    let mut tui = Tui::start_with(StartOpts {
+        port: Some("sim"),
+        installed_plugins: &[("sim_echo", SIM_ECHO)],
+        ..Default::default()
+    });
+    tui.wait_until_settled();
+    tui.wait_for("Plugin \"sim_echo\" loaded", READY);
+
+    tui.send_line("ping");
+
+    tui.wait_for("device got ping", SETTLE);
 }
 
 #[test]

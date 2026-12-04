@@ -8,13 +8,15 @@ use crate::{
     interfaces::{
         InterfaceCommand, InterfaceShared,
         file_transfer::{CHUNK_SIZE, FileTransfer},
+        sim_port::{SIM_PORT, SimPort},
     },
     plugin::engine::PluginEngineCommand,
     success, warning,
 };
 use chrono::Local;
 use serialport::{
-    DataBits, FlowControl, Parity, SerialPortInfo, SerialPortType, StopBits, UsbPortInfo,
+    DataBits, FlowControl, Parity, SerialPortBuilder, SerialPortInfo, SerialPortType, StopBits,
+    UsbPortInfo,
 };
 use std::{
     io::{self, Read, Write},
@@ -31,6 +33,36 @@ use std::{
 type SerialPort = serialport::TTYPort;
 #[cfg(target_os = "windows")]
 type SerialPort = serialport::COMPort;
+
+enum Port {
+    Device(SerialPort),
+    Sim(SimPort),
+}
+
+impl Read for Port {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Port::Device(port) => port.read(buf),
+            Port::Sim(port) => port.read(buf),
+        }
+    }
+}
+
+impl Write for Port {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Port::Device(port) => port.write(buf),
+            Port::Sim(port) => port.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Port::Device(port) => port.flush(),
+            Port::Sim(port) => port.flush(),
+        }
+    }
+}
 
 pub struct SerialShared {
     pub port: String,
@@ -70,7 +102,11 @@ pub enum SerialCommand {
     Disconnect,
     Exit,
     Setup(SerialSetup),
-    SendFile { path: String },
+    SendFile {
+        path: String,
+    },
+    /// Bytes the simulated device sends, read from the `sim` port.
+    SimSend(Vec<u8>),
 }
 
 #[derive(Copy, Clone)]
@@ -219,6 +255,12 @@ impl SerialInterface {
                         Self::start_file_transfer(&shared, &mut transfer, &path, &logger);
                         None
                     }
+                    SerialCommand::SimSend(bytes) => {
+                        if let Some(Port::Sim(sim)) = serial.as_mut() {
+                            sim.send_from_device(&bytes);
+                        }
+                        None
+                    }
                 };
                 Self::set_mode(shared.clone(), new_mode);
             }
@@ -361,7 +403,7 @@ impl SerialInterface {
 
     fn connect(
         shared: Arc<RwLock<InterfaceShared>>,
-        serial: &mut Option<SerialPort>,
+        serial: &mut Option<Port>,
         logger: &Logger,
         plugin_engine_cmd_sender: &Sender<PluginEngineCommand>,
         last_open_error: &mut Option<String>,
@@ -396,13 +438,19 @@ impl SerialInterface {
         }
 
         let open = |port: &str| {
-            serialport::new(port, baudrate)
-                .data_bits(data_bits)
-                .flow_control(flow_control)
-                .parity(parity)
-                .stop_bits(stop_bits)
-                .timeout(Duration::from_millis(Self::SERIAL_TIMEOUT_MS))
-                .open_native()
+            if port == SIM_PORT {
+                let sim = SimPort::new(plugin_engine_cmd_sender.clone());
+                return Ok((Port::Sim(sim), true));
+            }
+            Self::open_device(
+                serialport::new(port, baudrate)
+                    .data_bits(data_bits)
+                    .flow_control(flow_control)
+                    .parity(parity)
+                    .stop_bits(stop_bits)
+                    .timeout(Duration::from_millis(Self::SERIAL_TIMEOUT_MS)),
+            )
+            .map(|(port, baud_applied)| (Port::Device(port), baud_applied))
         };
 
         // Try the known path first. If it's gone but we know the device's USB
@@ -421,7 +469,8 @@ impl SerialInterface {
         }
 
         match connect_res {
-            Ok(ser) => {
+            Ok((ser, baud_applied)) => {
+                let is_sim = matches!(ser, Port::Sim(_));
                 *serial = Some(ser);
                 *last_open_error = None;
 
@@ -432,7 +481,12 @@ impl SerialInterface {
                 // current device instead of a previously connected one. A failed
                 // enumeration (`Unknown`) keeps the current value, so a transient
                 // lookup error never wipes a learned identity.
-                let desired_usb_id = match Self::connected_identity(&connected_port) {
+                let identity = if is_sim {
+                    PortIdentity::NonUsb
+                } else {
+                    Self::connected_identity(&connected_port)
+                };
+                let desired_usb_id = match identity {
                     PortIdentity::Unknown => usb_id.clone(),
                     PortIdentity::NonUsb => None,
                     PortIdentity::Usb(info) => Some(info),
@@ -459,6 +513,14 @@ impl SerialInterface {
                         "Serial device moved from \"{}\" to \"{}\"",
                         port,
                         connected_port
+                    );
+                }
+                if !baud_applied {
+                    warning!(
+                        logger,
+                        "\"{}\" refused the baud rate, as a pseudo-terminal does on macOS: {}bps is not applied",
+                        connected_port,
+                        baudrate
                     );
                 }
                 success!(
@@ -490,6 +552,26 @@ impl SerialInterface {
                 }
             }
         }
+    }
+
+    /// Opens the device `builder` describes and returns whether its baud rate
+    /// was applied: a macOS pseudo-terminal refuses one, so it opens without.
+    fn open_device(builder: SerialPortBuilder) -> serialport::Result<(SerialPort, bool)> {
+        let opened = builder.clone().open_native();
+        #[cfg(target_os = "macos")]
+        if let Err(err) = &opened
+            && Self::refuses_baud_rate(err)
+        {
+            return builder.baud_rate(0).open_native().map(|port| (port, false));
+        }
+        opened.map(|port| (port, true))
+    }
+
+    /// Whether `err` is the `ENOTTY` macOS returns for the baud rate ioctl
+    /// (`IOSSIOSPEED`) of a device that has none, such as a pseudo-terminal.
+    #[cfg(target_os = "macos")]
+    fn refuses_baud_rate(err: &serialport::Error) -> bool {
+        err.kind == serialport::ErrorKind::Unknown && err.description == "Not a typewriter"
     }
 
     /// The log line for a failed open of `port`: the OS error plus, for the
@@ -590,7 +672,7 @@ impl SerialInterface {
 
     fn disconnect(
         shared: Arc<RwLock<InterfaceShared>>,
-        serial: &mut Option<SerialPort>,
+        serial: &mut Option<Port>,
         logger: &Logger,
         plugin_engine_cmd_sender: &Sender<PluginEngineCommand>,
     ) -> Option<SerialMode> {
@@ -625,7 +707,7 @@ impl SerialInterface {
     fn setup(
         shared: Arc<RwLock<InterfaceShared>>,
         setup: SerialSetup,
-        serial: &mut Option<SerialPort>,
+        serial: &mut Option<Port>,
         logger: &Logger,
         plugin_engine_cmd_sender: &Sender<PluginEngineCommand>,
     ) -> Option<SerialMode> {
@@ -784,6 +866,32 @@ impl SerialConnections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_pseudo_terminal_opens_without_its_baud_rate() {
+        use serialport::SerialPort as _;
+
+        let (_master, slave) = serialport::TTYPort::pair().expect("create a PTY pair");
+        let name = slave.name().expect("the slave has a name");
+        drop(slave);
+
+        let (_port, baud_applied) =
+            SerialInterface::open_device(serialport::new(name, 115_200)).expect("open the PTY");
+
+        assert!(!baud_applied);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_enotty_counts_as_a_refused_baud_rate() {
+        let missing = serialport::Error::new(
+            serialport::ErrorKind::Io(io::ErrorKind::NotFound),
+            "No such file or directory",
+        );
+
+        assert!(!SerialInterface::refuses_baud_rate(&missing));
+    }
 
     /// Drive the generic file-transfer pump against an in-memory writer to
     /// confirm the serial glue streams every byte verbatim and clears the

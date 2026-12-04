@@ -96,7 +96,7 @@ pub enum Commands {
     /// Open a serial port. Without arguments, pick one interactively.
     Serial {
         /// Serial port to open, e.g. /dev/ttyUSB0 or COM3. Run `scope list` to
-        /// see what is available.
+        /// see what is available. `sim` opens a device simulated by a plugin.
         #[clap(add = ArgValueCompleter::new(completion::serial_ports))]
         port: Option<String>,
         /// Baud rate to open the port at, e.g. 115200.
