@@ -204,6 +204,8 @@ Data sent to the serial port always has a background to distinguish it from rece
 
 #### Freezing the output
 
+A line wider than the screen **wraps onto the next rows** instead of being cut at the edge (only the first row carries the timestamp), so there is no horizontal scrolling. Scrolling, the mouse wheel and `PageUp`/`PageDown` count screen rows, which lets you read a line taller than the screen row by row; selecting, copying, searching and bookmarks work on the line as a whole, so a selection that crosses wrapped rows is copied without any break added. A multi-line log message shows one row per line, without a trailing `\r\n`.
+
 While data is streaming in, the view follows the newest line. **Scroll up and the output freezes**: `PageUp`, the mouse wheel, or `Alt`+`PageUp` (`Ctrl` on Windows) to jump to the start of the history — the border switches from a **thick** to a **double** line to show the view is no longer live. New data keeps being received and recorded, it just doesn't move the screen, so you can read, select and copy in peace.
 
 To go **back to live**, press `Alt`+`PageDown` (`Ctrl`+`PageDown` on Windows) or simply scroll back down to the bottom; the border turns thick again and the view resumes following the newest line.
@@ -396,7 +398,7 @@ Rows with a **Config action** name are remappable via the `[shortcuts]` table in
 | `Home` / `End` | Move the cursor to the start / end of the input. | — |
 | `Ctrl`+`Left` / `Ctrl`+`Right` (`Alt` on macOS) | Move the cursor one word left / right. | `word_left` / `word_right` |
 | `Backspace` / `Delete` | Delete the character before / at the cursor. | — |
-| Mouse wheel | Scroll the history (hold `Ctrl` to scroll horizontally). | — |
+| Mouse wheel | Scroll the history, three rows per notch. | — |
 | Mouse drag | Select text (copy it with `Ctrl`+`C`). | — |
 | Mouse right-click | Toggle a bookmark on the clicked line (navigate with `Tab` / `Shift`+`Tab`). | — |
 
