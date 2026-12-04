@@ -1922,6 +1922,14 @@ return M
             b"modem at AT+CGATT?\r\n" => Some(b"uart:~$ modem at AT+CGATT?\r\n+CGATT: 1\r\nOK\r\n"),
             b"modem at AT+CSQ\r\n" => Some(b"uart:~$ modem at AT+CSQ\r\n+CME ERROR: 10\r\n"),
             b"modem at AT+NOECHO\r\n" => Some(b"OK\r\n"),
+            b"AT\r\n" => Some(b"AT\r\r\nOK\r\n"),
+            b"AT+CPIN?\r\n" => Some(b"AT+CPIN?\r\r\n+CPIN: READY\r\n\r\nOK\r\n"),
+            b"AT+CSQ\r\n" => Some(b"AT+CSQ\r\r\n+CSQ: 99,99\r\n\r\nOK\r\n"),
+            b"AT+CEREG?\r\n" => Some(b"AT+CEREG?\r\r\n+CEREG: 0,5\r\n\r\nOK\r\n"),
+            b"AT+COPS?\r\n" => Some(b"AT+COPS?\r\r\n+COPS: 0,0,\"TIM\",7\r\n\r\nOK\r\n"),
+            b"AT+CGDCONT?\r\n" => Some(
+                b"AT+CGDCONT?\r\r\n+CGDCONT: 1,\"IP\",\"internet\",\"0.0.0.0\",0,0\r\n\r\nOK\r\n",
+            ),
             _ => None,
         }
     }
@@ -2135,6 +2143,26 @@ return M
             !rig.seen.iter().any(|line| line.contains("already running")),
             "{:#?}",
             rig.seen
+        );
+    }
+
+    #[test]
+    fn the_example_suite_runs_against_a_modem() {
+        let mut rig = Rig::new("example-suite");
+        rig.load("auto_test", include_str!("../../plugins/auto_test.lua"));
+
+        rig.test(&["auto_test"]);
+        rig.wait_for_log("[auto_test:test] 4 passed, 0 failed, 1 skipped");
+
+        assert_eq!(
+            rig.report("[auto_test:test] ["),
+            [
+                "[auto_test:test] [1/5] sim_ready: pass",
+                "[auto_test:test] [2/5] signal: skip",
+                "[auto_test:test] [3/5] registered: pass",
+                "[auto_test:test] [4/5] on_lte: pass",
+                "[auto_test:test] [5/5] apn: pass",
+            ]
         );
     }
 
