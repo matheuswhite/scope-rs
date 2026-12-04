@@ -14,7 +14,8 @@ use crate::{
 };
 use chrono::Local;
 use serialport::{
-    DataBits, FlowControl, Parity, SerialPortInfo, SerialPortType, StopBits, UsbPortInfo,
+    DataBits, FlowControl, Parity, SerialPortBuilder, SerialPortInfo, SerialPortType, StopBits,
+    UsbPortInfo,
 };
 use std::{
     io::{self, Read, Write},
@@ -396,13 +397,14 @@ impl SerialInterface {
         }
 
         let open = |port: &str| {
-            serialport::new(port, baudrate)
-                .data_bits(data_bits)
-                .flow_control(flow_control)
-                .parity(parity)
-                .stop_bits(stop_bits)
-                .timeout(Duration::from_millis(Self::SERIAL_TIMEOUT_MS))
-                .open_native()
+            Self::open_device(
+                serialport::new(port, baudrate)
+                    .data_bits(data_bits)
+                    .flow_control(flow_control)
+                    .parity(parity)
+                    .stop_bits(stop_bits)
+                    .timeout(Duration::from_millis(Self::SERIAL_TIMEOUT_MS)),
+            )
         };
 
         // Try the known path first. If it's gone but we know the device's USB
@@ -421,7 +423,7 @@ impl SerialInterface {
         }
 
         match connect_res {
-            Ok(ser) => {
+            Ok((ser, baud_applied)) => {
                 *serial = Some(ser);
                 *last_open_error = None;
 
@@ -461,6 +463,14 @@ impl SerialInterface {
                         connected_port
                     );
                 }
+                if !baud_applied {
+                    warning!(
+                        logger,
+                        "\"{}\" refused the baud rate, as a pseudo-terminal does on macOS: {}bps is not applied",
+                        connected_port,
+                        baudrate
+                    );
+                }
                 success!(
                     logger,
                     "Connected at \"{}\" with {}bps",
@@ -490,6 +500,26 @@ impl SerialInterface {
                 }
             }
         }
+    }
+
+    /// Opens the device `builder` describes and returns whether its baud rate
+    /// was applied: a macOS pseudo-terminal refuses one, so it opens without.
+    fn open_device(builder: SerialPortBuilder) -> serialport::Result<(SerialPort, bool)> {
+        let opened = builder.clone().open_native();
+        #[cfg(target_os = "macos")]
+        if let Err(err) = &opened
+            && Self::refuses_baud_rate(err)
+        {
+            return builder.baud_rate(0).open_native().map(|port| (port, false));
+        }
+        opened.map(|port| (port, true))
+    }
+
+    /// Whether `err` is the `ENOTTY` macOS returns for the baud rate ioctl
+    /// (`IOSSIOSPEED`) of a device that has none, such as a pseudo-terminal.
+    #[cfg(target_os = "macos")]
+    fn refuses_baud_rate(err: &serialport::Error) -> bool {
+        err.kind == serialport::ErrorKind::Unknown && err.description == "Not a typewriter"
     }
 
     /// The log line for a failed open of `port`: the OS error plus, for the
@@ -784,6 +814,32 @@ impl SerialConnections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_pseudo_terminal_opens_without_its_baud_rate() {
+        use serialport::SerialPort as _;
+
+        let (_master, slave) = serialport::TTYPort::pair().expect("create a PTY pair");
+        let name = slave.name().expect("the slave has a name");
+        drop(slave);
+
+        let (_port, baud_applied) =
+            SerialInterface::open_device(serialport::new(name, 115_200)).expect("open the PTY");
+
+        assert!(!baud_applied);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_enotty_counts_as_a_refused_baud_rate() {
+        let missing = serialport::Error::new(
+            serialport::ErrorKind::Io(io::ErrorKind::NotFound),
+            "No such file or directory",
+        );
+
+        assert!(!SerialInterface::refuses_baud_rate(&missing));
+    }
 
     /// Drive the generic file-transfer pump against an in-memory writer to
     /// confirm the serial glue streams every byte verbatim and clears the
