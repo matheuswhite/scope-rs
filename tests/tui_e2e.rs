@@ -437,6 +437,19 @@ impl Tui {
 
     /// Block until the first render by waiting for the baud in the status bar,
     /// which (unlike `Connected at`) also shows for a port that never connects.
+    /// Reads and discards whatever scope writes to the virtual port, as a real
+    /// device would. Without it the PTY's buffer fills after a few KB of long
+    /// lines; where the port connects (Linux, and macOS since the PTY fix) the
+    /// write then fails and a `Cannot send` log lands in the middle of the test,
+    /// shifting the view it is measuring.
+    fn drain_device(&self) {
+        let mut wire = self.serial.master.try_clone().expect("clone the wire");
+        thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while matches!(wire.read(&mut sink), Ok(n) if n > 0) {}
+        });
+    }
+
     fn wait_until_ready(&self) {
         self.wait_for("115200bps", READY);
     }
@@ -601,6 +614,170 @@ fn a_frozen_viewport_keeps_its_lines_while_the_buffer_rotates() {
 
     // And the new lines really are in the history: jumping back to the end
     // (Alt+PageDown) resumes following the newest line.
+    tui.type_text("\x1b[6;3~"); // Alt+PageDown = jump_end
+    tui.wait_for("NEW3", SETTLE);
+}
+
+/// A line whose text is `n` characters long and tells its rows apart: digits
+/// counting up, ending in `END`.
+fn long_line(tag: &str, n: usize) -> String {
+    let body = (0..n - tag.len() - 3)
+        .map(|i| char::from(b'0' + (i % 10) as u8))
+        .collect::<String>();
+    format!("{tag}{body}END")
+}
+
+/// The rendered text of the scrollback rows, with the border, the timestamp and
+/// the scrollbar column cut off, so the rows of a wrapped line read back as the
+/// line itself.
+fn scrollback_text(tui: &Tui) -> Vec<String> {
+    tui.scrollback_rows()
+        .iter()
+        .map(|row| row.chars().skip(13).collect::<String>())
+        .collect()
+}
+
+#[test]
+fn a_long_line_wraps_instead_of_being_cut_at_the_edge() {
+    // Issue #275: a line wider than the screen used to be cut at its right
+    // edge, with no way to read the rest short of copying it out.
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_settled();
+    tui.drain_device();
+
+    let line = long_line("wide-", 400);
+    tui.send_line(&line);
+    tui.wait_for("END", SETTLE);
+
+    // The sent line is shown with its `\r\n` ending, which wraps with the rest.
+    let shown = scrollback_text(&tui)
+        .into_iter()
+        .filter(|row| !row.is_empty())
+        .collect::<Vec<_>>();
+    let joined = shown.concat();
+    assert!(
+        joined.contains(&format!("{line}\\r\\n")),
+        "every character of the line must be on screen, wrapped.\n{}",
+        tui.screen()
+    );
+    assert!(
+        shown.iter().filter(|row| row.starts_with("wide-")).count() == 1,
+        "only the first row starts the line"
+    );
+}
+
+#[test]
+fn a_wrapped_line_moves_by_rows_with_the_mouse_wheel() {
+    // The scroll is counted in screen rows, so a line over several rows is
+    // crossed row by row: one wheel notch (3 rows) shifts the view by exactly
+    // three rows, whether the rows belong to one line or to many.
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_settled();
+    tui.drain_device();
+
+    // 8 lines of 5 rows each overflow the 35-row pane.
+    for i in 0..8 {
+        tui.send_line(&long_line(&format!("n{i}-"), 700));
+    }
+    // Not `wait_for("n7-")`: that also matches the text still in the command bar.
+    let deadline = Instant::now() + SETTLE;
+    while !scrollback_text(&tui)
+        .iter()
+        .any(|row| row.starts_with("n7-"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "n7 never landed.\n{}",
+            tui.screen()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let bottom = scrollback_text(&tui);
+
+    tui.type_text("\x1b[<64;20;10M"); // wheel up, SGR mouse report
+    let up = loop {
+        let now = scrollback_text(&tui);
+        if now != bottom {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        up[3..],
+        bottom[..bottom.len() - 3],
+        "one notch up must shift the view down by exactly three rows"
+    );
+
+    tui.type_text("\x1b[<65;20;10M"); // wheel down
+    let deadline = Instant::now() + SETTLE;
+    while scrollback_text(&tui) != bottom {
+        assert!(
+            Instant::now() < deadline,
+            "wheel down must return to the same rows.\n{}",
+            tui.screen()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_top_of_a_line_taller_than_the_screen_can_be_reached() {
+    // 40 rows of a 35-row pane: the line has to be readable from its start to
+    // its end, the viewport starting in the middle of it.
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_settled();
+    tui.drain_device();
+
+    let line = long_line("tall-", 145 * 40);
+    tui.send_line(&line);
+    tui.wait_for("\\r\\n", SETTLE);
+    assert!(
+        !tui.screen().contains("tall-"),
+        "the pane follows the bottom, so the start is above the viewport"
+    );
+
+    tui.type_text("\x1b[5~\x1b[5~"); // PageUp x2 reaches the start
+    tui.wait_for("tall-", SETTLE);
+}
+
+#[test]
+fn a_frozen_viewport_of_wrapped_lines_keeps_its_rows_while_the_buffer_rotates() {
+    // Issue #218 again, with lines of several rows: the viewport slides by
+    // buffer lines while it is frozen, and must land on the same rows.
+    let mut tui = Tui::start_with(StartOpts {
+        config_toml: Some("capacity = 100\n"),
+        ..Default::default()
+    });
+    tui.wait_until_settled();
+    tui.drain_device();
+
+    for i in 1..=100 {
+        if i % 4 == 0 {
+            tui.send_line(&long_line(&format!("W{i:03}-"), 400));
+        } else {
+            tui.send_line(&format!("L{i:03}"));
+        }
+    }
+    tui.wait_for("L099", SETTLE);
+
+    tui.type_text("\x1b[5~"); // PageUp
+    tui.type_text("\x1b[5~");
+    let title = tui.title_row();
+    tui.wait_for_ingest(&title, SETTLE);
+    let frozen = tui.scrollback_rows();
+    let title = tui.title_row();
+
+    for i in 1..=3 {
+        tui.send_line(&format!("NEW{i}"));
+    }
+    tui.wait_for_ingest(&title, SETTLE);
+
+    assert_eq!(
+        tui.scrollback_rows(),
+        frozen,
+        "the frozen viewport moved while wrapped lines rotated out"
+    );
+
     tui.type_text("\x1b[6;3~"); // Alt+PageDown = jump_end
     tui.wait_for("NEW3", SETTLE);
 }
