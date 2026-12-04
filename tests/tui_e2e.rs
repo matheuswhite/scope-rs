@@ -14,11 +14,6 @@
 //! These tests are Unix-only and spawn the built binary, so they are slower than
 //! the unit tests. Run them with:
 //!   cargo test --test tui_e2e
-//! The serial-RX test runs on Linux but is `#[ignore]`d on macOS: macOS sets the
-//! baud rate via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope
-//! can't open the virtual serial port there. On macOS run it explicitly (it will
-//! fail to connect) with:
-//!   cargo test --test tui_e2e -- --ignored
 
 #![cfg(unix)]
 
@@ -440,33 +435,17 @@ impl Tui {
         }
     }
 
-    /// Block until the TUI has finished its first render — the precondition for
-    /// injecting keystrokes — by waiting for the configured baud in the status bar.
-    ///
-    /// We deliberately do NOT wait for the "Connected at ..." serial log,
-    /// because whether it ever appears is platform-dependent: a PTY-backed port
-    /// connects on Linux but not on macOS, where setting the baud via the
-    /// IOSSIOSPEED ioctl fails with ENOTTY (the same limitation that gates the
-    /// macOS-only ignore on the RX test). The status bar is a portable,
-    /// connection-independent render signal. A live connection isn't needed here
-    /// anyway — the command bar parses and echoes input regardless of link
-    /// state, and the PTY buffers keystrokes so none are lost even if written
-    /// before crossterm starts reading.
+    /// Block until the first render by waiting for the baud in the status bar,
+    /// which (unlike `Connected at`) also shows for a port that never connects.
     fn wait_until_ready(&self) {
         self.wait_for("115200bps", READY);
     }
 
-    /// [`Self::wait_until_ready`], plus the start-up logs in the scrollback,
-    /// for tests that count its lines: `Connected at` on Linux, and on macOS,
-    /// where the port never connects, the "Not connected" of a typed line.
-    fn wait_until_settled(&mut self) {
+    /// [`Self::wait_until_ready`], plus the `Connected at` log, which lands
+    /// after the first render, for tests that count the scrollback's lines.
+    fn wait_until_settled(&self) {
         self.wait_until_ready();
-        if cfg!(target_os = "linux") {
-            self.wait_for("Connected at", READY);
-        } else {
-            self.send_line("settle");
-            self.wait_for("Not connected: messages are dropped", READY);
-        }
+        self.wait_for("Connected at", READY);
     }
 
     /// Headless counterpart of [`Self::wait_until_ready`]: press `Ctrl+K` until
@@ -1065,10 +1044,6 @@ fn scrollbar_thumb_reaches_both_ends() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn received_bytes_are_displayed() {
     let mut tui = Tui::start(&[]);
     tui.wait_until_ready();
@@ -1083,10 +1058,6 @@ fn received_bytes_are_displayed() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn ctrl_h_toggles_special_character_visibility() {
     let mut tui = Tui::start(&[]);
     tui.wait_until_ready();
@@ -1304,19 +1275,11 @@ fn recv_hooks_see_the_same_stream(headless: bool) {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn recv_hooks_in_the_tui() {
     recv_hooks_see_the_same_stream(false);
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn recv_hooks_in_headless() {
     recv_hooks_see_the_same_stream(true);
 }
