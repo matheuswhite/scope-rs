@@ -992,6 +992,8 @@ Each received line is cleaned before it is matched or returned: ANSI color codes
 
 Only one `send_and_wait` is on the wire at a time, whichever plugin calls it: a call made while another one waits is sent once that one ends, and its timeout starts when it is sent. After a call ends without its reply (a timeout, or the plugin being unloaded), the next one is sent only once the device has stayed quiet for 300 ms, or after 5 s at most; what the device sends meanwhile is dropped, so a reply that comes shortly after its timeout does not answer the next call. A reply that comes later than that still can, so give a slow command (like `AT+COPS=?`) a timeout long enough for its answer.
 
+Each line the device sends meanwhile starts the 300 ms again, unless the failed call would have left it out (by `ignore_msg`, as its echo, or as a line before its echo). So a device that keeps sending other lines, such as unsolicited reports or its own logs, holds the next call for the whole 5 s after every failure, retries included: add those lines to `config.ignore_msg`.
+
 The patterns are regular expressions (the same syntax as [Regex](#regex)) that must match the **whole** line, except `strip_msg`, which removes every match: `"OK"` matches `OK`, but not `+CPBR: 1,"BOOK"`. Write `.*` to match part of a line, e.g. `"\\+CME ERROR: .*"`.
 
 ```lua
@@ -1084,11 +1086,13 @@ Each plugin gets its own panel, stacked below the others, and a new run of the s
 
 ### Stopping a suite
 
-`!test stop` stops the running suite: the test being run ends and is counted as skipped with the message `"stopped by !test stop"` (unless it had passed), the tests after it are skipped with the message `"not run: the suite was stopped"`, and `teardown_suite` still runs. It works whatever the test is doing, waiting on `send_and_wait` or `sys.sleep_ms`, or looping in Lua. Suites waiting for their turn are dropped.
+`!test stop` stops the running suite: the test being run ends and is counted as skipped with the message `"stopped by !test stop"` (unless it had already passed, or failed on its own), the tests after it are skipped with the message `"not run: the suite was stopped"`, and `teardown_suite` still runs. It works whatever the test is doing, waiting on `send_and_wait` or `sys.sleep_ms`, or looping in Lua; a test that catches the stop with `pcall` is interrupted again, until it ends. Suites waiting for their turn are dropped.
 
-`config.test_timeout` sets how many milliseconds a test may run: past it, the test fails with `the test ran past config.test_timeout (… ms)` and the suite goes on with the next one. It is unset by default, so a test can wait as long as its calls do.
+`config.test_timeout` sets how many milliseconds a test may run: past it, the test fails with `the test ran past config.test_timeout (… ms)` and the suite goes on with the next one. As with the stop, a test that catches the timeout is interrupted again until it ends. The value is read once, after `setup_suite`, and must be a whole number: otherwise no test runs (each one fails with `not run: config.test_timeout is not a whole number`) and `teardown_suite` still runs. It is unset by default, so a test can wait as long as its calls do.
 
 Quitting `Scope` stops a running suite as well. A plugin can't quit `Scope` itself: `os.exit` raises an error.
+
+The stop, the timeout and quitting can't interrupt Lua code running inside a coroutine that the test creates itself (`coroutine.create`, `coroutine.wrap`): they take effect once the coroutine yields or returns. A loop in there that never does keeps the suite, and `Scope`, from ending.
 
 ### Running a suite from the command line
 
@@ -1098,7 +1102,7 @@ Quitting `Scope` stops a running suite as well. A plugin can't quit `Scope` itse
 scope --headless --plugin modem.lua --test modem serial /dev/ttyUSB0 115200
 ```
 
-`Scope` waits up to 10 seconds for the interface to connect before it runs the suite. The exit code tells how it went: `0` when no test failed, `1` when one did, and `2` when the suite did not run to its end (no such test, a plugin that failed to load, a suite stopped). A last line sums it up: `Test suite: 4 passed, 0 failed, 1 skipped`. When the output is not a terminal (a pipe, a CI log), `--headless` prints plain text, without colors.
+`Scope` waits up to 10 seconds for the interface to connect before it runs the suite. The exit code tells how it went: `0` when no test failed, `3` when one did, and `4` when the suite did not run to its end (no such test, a plugin that failed to load, a suite stopped). `1` and `2` are `Scope`'s own errors, as without `--test`: a failed start-up (a malformed `config.toml`, say) and a wrong argument, so a CI job can tell them from a failed test. A last line sums it up: `Test suite: 4 passed, 0 failed, 1 skipped`. When the output is not a terminal (a pipe, a CI log), `--headless` prints plain text, without colors.
 
 ### Example
 

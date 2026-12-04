@@ -320,7 +320,7 @@ In headless mode:
 - **Scroll, search and copy are delegated to your terminal emulator** — they don't exist inside `Scope` here.
 - **Nothing is written to disk** — no session record, backup, or `!record`. Redirect stdout yourself if you want a capture.
 
-To reach the normal `Scope` commands (`!plugin`, `!connect`, `@tags`, `$hex`, history, …), press **`Ctrl+K`**: a blinking `> ` prompt (black on yellow) appears and incoming output is held back while you type. Press **Enter** to run the command (or **Esc** / an empty Enter to cancel) and return to the raw bridge. Every command available in the normal command bar works here. To **quit**, press **`Ctrl+K`** then **`Ctrl+Q`**, or run the **`!exit`** (alias `!quit`) command.
+To reach the normal `Scope` commands (`!plugin`, `!connect`, `@tags`, `$hex`, history, …), press **`Ctrl+K`**: a blinking `> ` prompt (black on yellow) appears and incoming output is held back while you type. Press **Enter** to run the command (or **Esc** / an empty Enter to cancel) and return to the raw bridge. Every command available in the normal command bar works here. To **quit**, press **`Ctrl+K`** then **`Ctrl+Q`**, or run the **`!exit`** (alias `!quit`) command. With stdout redirected (`scope --headless … | tee session.log`), the prompt is drawn on stderr instead, when that is still your terminal, so it stays out of the capture.
 
 > **Driving headless mode from an AI agent?** [`matheuswhite/scope-skill`](https://github.com/matheuswhite/scope-skill) is a Claude Code skill that wraps this bridge — it connects, sends text / `$hex` / `@tags` / commands, and reads the device's replies over serial or RTT, all without the TUI.
 
@@ -418,7 +418,7 @@ Global options (given before the command):
 | `-n, --name <NAME>` | timestamp | Base name for the session record file. |
 | `--headless` | off | Run without the TUI as a raw terminal↔wire bridge (see [Headless mode](#headless-mode)). |
 | `--plugin <FILE>` | none | Load a Lua plugin at start-up, as `!plugin load` does. Repeat it to load several. |
-| `--test <SUITE>` | none | Run a test suite once connected, as `!test <SUITE>` does (e.g. `--test modem` or `--test "modem cops"`), then quit. The exit code is `0` when no test failed, `1` when one did and `2` when the suite did not run to its end (see [Running a suite from the command line](plugins/README.md#running-a-suite-from-the-command-line)). |
+| `--test <SUITE>` | none | Run a test suite once connected, as `!test <SUITE>` does (e.g. `--test modem` or `--test "modem cops"`), then quit. The exit code is `0` when no test failed, `3` when one did and `4` when the suite did not run to its end; `1` (a failed start-up, e.g. a malformed `config.toml`) and `2` (a wrong argument) keep their meaning (see [Running a suite from the command line](plugins/README.md#running-a-suite-from-the-command-line)). |
 
 ## Configuration File
 
