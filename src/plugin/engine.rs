@@ -259,20 +259,23 @@ impl PluginEngine {
                                 &private.interrupt,
                             ) {
                                 Ok(next) => {
-                                    let calls = plugin.disown_calls();
-                                    suites.abandon(&calls, &private);
-                                    stop_calls(
-                                        &calls,
-                                        &mut waits,
-                                        [&mut interface_recv_reqs, &mut rtt_read_reqs],
-                                        &engine_gate,
-                                    );
-                                    plugin.spawn_method_call(
-                                        &mut engine_gate,
-                                        "on_unload",
-                                        (),
-                                        false,
-                                    );
+                                    // An on_unload already running swaps it in.
+                                    if let PluginUnloadMode::None = plugin.unload_mode() {
+                                        let calls = plugin.disown_calls();
+                                        suites.abandon(&calls, &private);
+                                        stop_calls(
+                                            &calls,
+                                            &mut waits,
+                                            [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                                            &engine_gate,
+                                        );
+                                        plugin.spawn_method_call(
+                                            &mut engine_gate,
+                                            "on_unload",
+                                            (),
+                                            false,
+                                        );
+                                    }
                                     plugin.set_unload_mode(PluginUnloadMode::Reload);
                                     reloads.insert(plugin_name, next);
                                 }
@@ -453,15 +456,30 @@ impl PluginEngine {
                             continue 'plugin_engine_loop;
                         };
 
-                        let calls = plugin.disown_calls();
-                        suites.abandon(&calls, &private);
-                        stop_calls(
-                            &calls,
-                            &mut waits,
-                            [&mut interface_recv_reqs, &mut rtt_read_reqs],
-                            &engine_gate,
-                        );
-                        plugin.spawn_method_call(&mut engine_gate, "on_unload", (), false);
+                        match plugin.unload_mode() {
+                            PluginUnloadMode::None => {
+                                let calls = plugin.disown_calls();
+                                suites.abandon(&calls, &private);
+                                stop_calls(
+                                    &calls,
+                                    &mut waits,
+                                    [&mut interface_recv_reqs, &mut rtt_read_reqs],
+                                    &engine_gate,
+                                );
+                                plugin.spawn_method_call(&mut engine_gate, "on_unload", (), false);
+                            }
+                            PluginUnloadMode::Unload => {
+                                info!(
+                                    private.logger,
+                                    "Plugin \"{}\" is already being unloaded", plugin_name
+                                );
+                            }
+                            PluginUnloadMode::Reload => {
+                                let plugin_name = Arc::new(plugin_name);
+                                reloads.remove(&plugin_name);
+                                suites.drop_held(&plugin_name, &private);
+                            }
+                        }
                         plugin.set_unload_mode(PluginUnloadMode::Unload);
                     }
                     PluginEngineCommand::UserCommand {
@@ -1416,7 +1434,7 @@ impl PluginEngine {
     ) {
         let catalog = plugin_list
             .iter()
-            .map(|(name, plugin)| (name.clone(), plugin.tests()))
+            .map(|(name, plugin)| (name.clone(), reloads.get(name).unwrap_or(plugin).tests()))
             .collect::<Vec<_>>();
         let selection = match suite::select(&args, &catalog) {
             Ok(selection) => selection,
@@ -1436,7 +1454,7 @@ impl PluginEngine {
             return;
         }
 
-        // The tests are selected again from the reloaded plugin.
+        // Selected from the reloaded plugin, which runs it once loaded.
         if reloads.contains_key(&selection.plugin) {
             suites.reloading.push((selection.plugin, args, report));
             return;
@@ -1558,6 +1576,21 @@ impl Suites {
         done.into_iter()
             .map(|(_, args, report)| (args, report))
             .collect()
+    }
+
+    /// Ends the suites held for `plugin`'s reload, which an unload cancelled.
+    fn drop_held(&mut self, plugin: &Arc<String>, private: &PluginEngineConnections) {
+        let (dropped, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reloading)
+            .into_iter()
+            .partition(|(held, ..)| held == plugin);
+        self.reloading = held;
+        for (_, _, report) in dropped {
+            error!(
+                private.logger,
+                "Plugin \"{}\" is being unloaded: its test suite was dropped", plugin
+            );
+            send_report(report, SuiteReport::NotRun);
+        }
     }
 
     /// The running suite is over: tell whoever waits for it how it went.
@@ -2411,6 +2444,117 @@ return M
                 stopped: false,
             })
         );
+    }
+
+    const SLOW_UNLOAD_PLUGIN: &str = r#"
+local scope = require("scope")
+local M = {}
+function M.on_unload() scope.sys.sleep_ms(300) end
+function M.test_old() end
+return M
+"#;
+
+    fn reload_as(rig: &Rig, name: &str, code: &str) {
+        let source = rig.tmp.path().join(format!("{name}.lua"));
+        fs::write(&source, code).unwrap();
+        rig.send(PluginEngineCommand::LoadPlugin {
+            filepath: source.to_str().unwrap().to_string(),
+        });
+    }
+
+    fn run_args_with_report(rig: &Rig, args: &[&str]) -> mpsc::Receiver<super::SuiteReport> {
+        let (report, outcome) = mpsc::channel();
+        rig.send(PluginEngineCommand::RunTests {
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            report: Some(report),
+        });
+        outcome
+    }
+
+    #[test]
+    fn a_test_only_the_reloaded_file_has_runs_when_asked_for_during_the_reload() {
+        let mut rig = Rig::new("reload-new-test");
+        rig.load("slow", SLOW_UNLOAD_PLUGIN);
+
+        reload_as(
+            &rig,
+            "slow",
+            &SLOW_UNLOAD_PLUGIN.replace("test_old", "test_new"),
+        );
+        let outcome = run_args_with_report(&rig, &["slow", "new"]);
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 1,
+                failed: 0,
+                skipped: 0,
+                stopped: false,
+            })
+        );
+    }
+
+    #[test]
+    fn unloading_a_plugin_twice_unloads_it_once() {
+        let mut rig = Rig::new("unload-twice");
+        rig.load("slow", SLOW_UNLOAD_PLUGIN);
+
+        for _ in 0..2 {
+            rig.send(PluginEngineCommand::UnloadPlugin {
+                plugin_name: "slow".to_string(),
+            });
+        }
+        rig.wait_for_log("Plugin \"slow\" unloaded");
+        rig.load("slow", SLOW_UNLOAD_PLUGIN);
+
+        assert_eq!(rig.count("Plugin \"slow\" unloaded"), 1, "{:#?}", rig.seen);
+        assert_eq!(rig.count("is already being unloaded"), 1, "{:#?}", rig.seen);
+    }
+
+    #[test]
+    fn loading_a_plugin_while_it_unloads_reloads_it() {
+        let mut rig = Rig::new("load-while-unloading");
+        rig.load("slow", SLOW_UNLOAD_PLUGIN);
+
+        rig.send(PluginEngineCommand::UnloadPlugin {
+            plugin_name: "slow".to_string(),
+        });
+        reload_as(
+            &rig,
+            "slow",
+            &SLOW_UNLOAD_PLUGIN.replace("test_old", "test_new"),
+        );
+        let outcome = run_args_with_report(&rig, &["slow", "new"]);
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 1,
+                failed: 0,
+                skipped: 0,
+                stopped: false,
+            })
+        );
+        rig.wait_for_log("Plugin \"slow\" reloaded");
+    }
+
+    #[test]
+    fn unloading_a_plugin_while_it_reloads_drops_its_held_suite() {
+        let mut rig = Rig::new("unload-while-reloading");
+        rig.load("slow", SLOW_UNLOAD_PLUGIN);
+
+        reload_as(&rig, "slow", SLOW_UNLOAD_PLUGIN);
+        let outcome = run_args_with_report(&rig, &["slow"]);
+        rig.send(PluginEngineCommand::UnloadPlugin {
+            plugin_name: "slow".to_string(),
+        });
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::NotRun)
+        );
+        rig.wait_for_log("Plugin \"slow\" unloaded");
+        assert_eq!(rig.count("reloaded"), 0, "{:#?}", rig.seen);
     }
 
     #[test]
