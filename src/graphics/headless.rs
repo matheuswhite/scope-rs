@@ -132,7 +132,7 @@ fn run_headless(
             // On return from command mode, wipe the prompt line and flush the
             // output that was held back while it was up.
             if !prev_raw {
-                prompt.draw(&mut out, "\r\x1b[2K");
+                prompt.draw(&mut out, &mut io::stderr(), "\r\x1b[2K");
                 if !held.is_empty() {
                     let _ = out.write_all(&held);
                     held.clear();
@@ -196,6 +196,7 @@ fn run_headless(
                 };
                 prompt.draw(
                     &mut out,
+                    &mut io::stderr(),
                     &format!(
                         "\r\x1b[2K{}> {}\x1b[0m\r\x1b[{}G",
                         sgr,
@@ -219,7 +220,7 @@ fn run_headless(
 
     // A `Ctrl+K` `Ctrl+Q` quit leaves the prompt up.
     if !prev_raw {
-        prompt.draw(&mut out, "\r\x1b[2K");
+        prompt.draw(&mut out, &mut io::stderr(), "\r\x1b[2K");
     }
     let _ = out.write_all(&held);
     // A `--test` run quits right after its last log, often why the run failed.
@@ -240,7 +241,7 @@ fn run_headless(
 
 /// Where the `Ctrl+K` prompt is drawn: on stdout when it is a terminal, else
 /// on stderr when that one is (`scope --headless … | tee log`), else nowhere.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Prompt {
     Stdout,
     Stderr,
@@ -249,23 +250,25 @@ enum Prompt {
 
 impl Prompt {
     fn detect() -> Self {
-        if io::stdout().is_terminal() {
-            Self::Stdout
-        } else if io::stderr().is_terminal() {
-            Self::Stderr
-        } else {
-            Self::Hidden
+        Self::for_terminals(io::stdout().is_terminal(), io::stderr().is_terminal())
+    }
+
+    /// The prompt's stream, given whether stdout and stderr are terminals.
+    fn for_terminals(stdout: bool, stderr: bool) -> Self {
+        match (stdout, stderr) {
+            (true, _) => Self::Stdout,
+            (false, true) => Self::Stderr,
+            (false, false) => Self::Hidden,
         }
     }
 
-    fn draw(self, stdout: &mut impl Write, text: &str) {
-        let _ = match self {
-            Self::Stdout => stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush()),
-            Self::Stderr => io::stderr().write_all(text.as_bytes()),
-            Self::Hidden => Ok(()),
+    fn draw(self, stdout: &mut impl Write, stderr: &mut impl Write, text: &str) {
+        let out: &mut dyn Write = match self {
+            Self::Stdout => stdout,
+            Self::Stderr => stderr,
+            Self::Hidden => return,
         };
+        let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
     }
 }
 
@@ -322,5 +325,30 @@ mod tests {
         assert_eq!(log_sgr(LogLevel::Success), "\x1b[30;102m");
         assert_eq!(log_sgr(LogLevel::Info), "\x1b[30;46m");
         assert_eq!(log_sgr(LogLevel::Debug), "\x1b[30;100m");
+    }
+
+    #[test]
+    fn the_prompt_goes_to_the_first_terminal_and_never_to_a_redirected_stdout() {
+        assert_eq!(Prompt::for_terminals(true, true), Prompt::Stdout);
+        assert_eq!(Prompt::for_terminals(true, false), Prompt::Stdout);
+        assert_eq!(Prompt::for_terminals(false, true), Prompt::Stderr);
+        assert_eq!(Prompt::for_terminals(false, false), Prompt::Hidden);
+    }
+
+    #[test]
+    fn the_prompt_is_drawn_only_on_its_own_stream() {
+        for (prompt, on_stdout, on_stderr) in [
+            (Prompt::Stdout, "> AT", ""),
+            (Prompt::Stderr, "", "> AT"),
+            (Prompt::Hidden, "", ""),
+        ] {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            prompt.draw(&mut stdout, &mut stderr, "> AT");
+            assert_eq!(
+                (stdout.as_slice(), stderr.as_slice()),
+                (on_stdout.as_bytes(), on_stderr.as_bytes()),
+                "{prompt:?}"
+            );
+        }
     }
 }
