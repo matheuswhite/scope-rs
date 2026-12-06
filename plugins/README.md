@@ -500,6 +500,8 @@ If you call this command, and it didn't work it's because you don't reload the p
 !plugin load analytics.lua
 ```
 
+The new version replaces the loaded one once the loaded one's `on_unload` returns. A `!plugin load` sent while the plugin is being unloaded reloads it instead, and a `!plugin unload` sent while it is being reloaded unloads it and drops the `!test` waiting for the reload.
+
 ## Regex
 
 A good statistic for our analytics plugin is how many times a message that starts with `AT` appears. This is a good way to check how many AT commands has sent. First, let's import the regex functions from scope standard library.
@@ -1086,9 +1088,9 @@ Each plugin gets its own panel, stacked below the others, and a new run of the s
 
 ### Stopping a suite
 
-`!test stop` stops the running suite: the test being run ends and is counted as skipped with the message `"stopped by !test stop"` (unless it had already passed, or failed on its own), the tests after it are skipped with the message `"not run: the suite was stopped"`, and `teardown_suite` still runs. It works whatever the test is doing, waiting on `send_and_wait` or `sys.sleep_ms`, or looping in Lua; a test that catches the stop with `pcall` is interrupted again, until it ends. Suites waiting for their turn are dropped.
+`!test stop` stops the running suite: the test being run ends and is counted as skipped with the message `"the suite was stopped by !test stop"` (unless it had already ended), the tests after it are skipped with the message `"not run: the suite was stopped"`, and `teardown_suite` still runs. Every test that does not pass while the stop is pending is skipped, so one that catches the stop with `pcall` and then fails an assert is skipped too, and a stop during `setup_suite` skips the suite instead of failing it. It works whatever the test is doing, waiting on `send_and_wait` or `sys.sleep_ms`, or looping in Lua. A test that catches the stop is interrupted again until it ends, and its `send`, `recv` and `send_and_wait` calls raise the stop instead of reaching the device. Suites waiting for their turn are dropped.
 
-`config.test_timeout` sets how many milliseconds a test may run: past it, the test fails with `the test ran past config.test_timeout (… ms)` and the suite goes on with the next one. As with the stop, a test that catches the timeout is interrupted again until it ends. The value is read once, after `setup_suite`, and must be a whole number: otherwise no test runs (each one fails with `not run: config.test_timeout is not a whole number`) and `teardown_suite` still runs. It is unset by default, so a test can wait as long as its calls do.
+`config.test_timeout` sets how many milliseconds a test may run: past it, the test fails with `the test ran past config.test_timeout (… ms)` and the suite goes on with the next one. As with the stop, a test that catches the timeout is interrupted again until it ends, and its calls to the device raise the timeout. The value is read once, after `setup_suite`, and must be a whole number: otherwise no test runs (each one fails with `not run: config.test_timeout is not a whole number`) and `teardown_suite` still runs. It is unset by default, so a test can wait as long as its calls do.
 
 Quitting `Scope` stops a running suite as well. A plugin can't quit `Scope` itself: `os.exit` raises an error.
 
