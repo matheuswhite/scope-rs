@@ -12,12 +12,20 @@ use super::{
     messages::{PluginInternalRequest, PluginMethodMessage, PluginRequest, PluginResponse},
     shell::Shell,
 };
-use mlua::{Debug, Function, HookTriggers, IntoLuaMulti, Lua, Table, Thread, Value};
+use mlua::{Debug, Function, HookTriggers, IntoLuaMulti, Lua, MultiValue, Table, Thread, Value};
 use regex::Regex;
-use std::{ffi::OsStr, path::Path, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 /// Why the coroutine must stop now, checked between Lua instructions.
 pub type Interrupt = Arc<dyn Fn() -> Option<Interruption> + Send + Sync>;
+
+/// What a test suite's coroutine needs to be interrupted.
+#[derive(Clone)]
+pub struct SuiteRunner {
+    pub interrupt: Interrupt,
+    /// The chunk name Lua gives the bundled `scope.lua`, `@<dir>/scope.lua`.
+    pub scope_module: Arc<str>,
+}
 
 /// How often a test suite's `sys.sleep_ms` checks whether it was stopped.
 const SLEEP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
@@ -28,20 +36,20 @@ const RUNNER_CHUNK: &str = "=scope test runner";
 /// How many Lua instructions a suite runs between two interrupt checks.
 const HOOK_PERIOD: u32 = 10_000;
 
-/// Checks `interrupt` every `period` instructions of the suite's coroutine,
-/// and at every instruction while an interruption is pending.
-fn set_suite_hook(thread: &Thread, interrupt: Interrupt, period: u32) {
+/// Checks the runner's interrupt every `period` instructions of the suite's
+/// coroutine, and at every instruction while an interruption is pending.
+fn set_suite_hook(thread: &Thread, runner: SuiteRunner, period: u32) {
     thread.set_hook(
         HookTriggers::new().every_nth_instruction(period),
         move |lua, debug| {
-            let why = interrupt();
+            let why = (runner.interrupt)();
             let next = if why.is_some() { 1 } else { HOOK_PERIOD };
             if next != period {
-                set_suite_hook(&lua.current_thread(), interrupt.clone(), next);
+                set_suite_hook(&lua.current_thread(), runner.clone(), next);
             }
 
             match why {
-                Some(why) if why.stops_the_runner() || !in_runner(&debug) => {
+                Some(why) if why.stops_the_runner() || !in_runner(&debug, &runner) => {
                     Err(mlua::Error::external(why.to_string()))
                 }
                 _ => Ok(()),
@@ -52,14 +60,11 @@ fn set_suite_hook(thread: &Thread, interrupt: Interrupt, period: u32) {
 
 /// Whether the hook broke into scope's test runner, in `suite.lua` or in the
 /// bundled `scope.lua`, rather than into the plugin's own code.
-fn in_runner(debug: &Debug) -> bool {
-    let Some(source) = debug.source().source else {
-        return false;
-    };
-    source == RUNNER_CHUNK
-        || source
-            .strip_prefix('@')
-            .is_some_and(|path| Path::new(path).file_name() == Some(OsStr::new("scope.lua")))
+fn in_runner(debug: &Debug, runner: &SuiteRunner) -> bool {
+    debug
+        .source()
+        .source
+        .is_some_and(|source| source == RUNNER_CHUNK || source == *runner.scope_module)
 }
 
 /// How the coroutine running a method call enters the plugin.
@@ -71,7 +76,7 @@ pub enum Entry {
     Unpack,
     /// The test runner of `scope.lua`, over the `test_*` names in the args,
     /// interruptible even inside Lua code that never yields.
-    TestSuite(Interrupt),
+    TestSuite(SuiteRunner),
 }
 
 pub struct PluginMethodCallArgs<T> {
@@ -118,7 +123,7 @@ impl PluginMethodCall {
             gate,
             logger: logger.clone(),
             interrupt: match &entry {
-                Entry::TestSuite(interrupt) => Some(interrupt.clone()),
+                Entry::TestSuite(runner) => Some(runner.interrupt.clone()),
                 Entry::Args | Entry::Unpack => None,
             },
         };
@@ -161,11 +166,15 @@ impl PluginMethodCall {
         };
         let thread: Thread = chunk.eval_async().await.map_err(|err| err.to_string())?;
 
-        if let Entry::TestSuite(interrupt) = &entry {
-            set_suite_hook(&thread, interrupt.clone(), HOOK_PERIOD);
+        let mut args = initial_args
+            .into_lua_multi(lua)
+            .map_err(|err| err.to_string())?;
+        if let Entry::TestSuite(runner) = &entry {
+            set_suite_hook(&thread, runner.clone(), HOOK_PERIOD);
+            args = Self::with_stopping(lua, args, runner.interrupt.clone())?;
         }
 
-        let Some(mut table) = self.call_fn_inner(lua, &thread, initial_args).await? else {
+        let Some(mut table) = self.call_fn_inner(lua, &thread, args).await? else {
             return Ok(());
         };
 
@@ -301,6 +310,22 @@ impl PluginMethodCall {
                 PluginResponse::ShellExist { exist }
             }
         }
+    }
+
+    /// `args` followed by `stopping()`, which tells the runner whether
+    /// `!test stop` is pending.
+    fn with_stopping<'a>(
+        lua: &'a Lua,
+        args: MultiValue<'a>,
+        interrupt: Interrupt,
+    ) -> Result<MultiValue<'a>, String> {
+        let stopping = lua
+            .create_function(move |_, ()| Ok(interrupt() == Some(Interruption::Stopped)))
+            .map_err(|err| err.to_string())?;
+        let mut args = args.into_vec();
+        args.push(Value::Function(stopping));
+
+        Ok(MultiValue::from_vec(args))
     }
 
     /// The value to resume the coroutine with when its request is invalid:

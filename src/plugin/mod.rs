@@ -13,7 +13,7 @@ use crate::infra::LogLevel;
 use crate::infra::logger::Logger;
 use crate::plugin::method_call::PluginMethodCallArgs;
 use bridge::PluginEngineGate;
-use method_call::{Entry, PluginMethodCall};
+use method_call::{Entry, PluginMethodCall, SuiteRunner};
 use mlua::{Function, IntoLua, IntoLuaMulti, Lua, LuaOptions, Table, Value};
 use std::collections::HashSet;
 use std::fmt;
@@ -74,6 +74,7 @@ pub struct Plugin {
     calls: HashSet<u64>,
     interrupt: Arc<PluginInterrupt>,
     deadline: TestDeadline,
+    scope_module: Arc<str>,
     unload_mode: PluginUnloadMode,
     logger: Logger,
 }
@@ -104,6 +105,9 @@ impl Plugin {
             .map_err(|err| err.to_string())?;
         let plugin_dir = load_filepath.parent().unwrap_or(Path::new("/"));
         let code = std::fs::read_to_string(&load_filepath).map_err(|err| err.to_string())?;
+        let search = format!("{}/?.lua", plugin_dir.to_string_lossy());
+        // Lua names a required file "@" and the path entry, every "?" replaced.
+        let scope_module = format!("@{}", search.replace('?', "scope")).into();
         {
             let package: Table = lua
                 .globals()
@@ -111,10 +115,7 @@ impl Plugin {
                 .map_err(|err| err.to_string())?;
             let path: String = package.get("path").map_err(|err| err.to_string())?;
             package
-                .set(
-                    "path",
-                    format!("{}/?.lua;{}", plugin_dir.to_string_lossy(), path),
-                )
+                .set("path", format!("{search};{path}"))
                 .map_err(|err| err.to_string())?;
         }
         let file = source_filepath
@@ -148,6 +149,7 @@ impl Plugin {
             calls: HashSet::new(),
             interrupt,
             deadline: TestDeadline::default(),
+            scope_module,
             log_level: LogLevel::Info,
             unload_mode: PluginUnloadMode::None,
             logger,
@@ -281,12 +283,21 @@ impl Plugin {
     ) -> Option<u64> {
         let interrupt = self.interrupt.clone();
         let deadline = self.deadline.clone();
+        let runner = SuiteRunner {
+            interrupt: Arc::new(move || suite_interrupted(&interrupt, &deadline)),
+            scope_module: self.scope_module.clone(),
+        };
         self.spawn(
             gate,
             "test",
             (tests, SUITE_STOPPED),
-            Entry::TestSuite(Arc::new(move || suite_interrupted(&interrupt, &deadline))),
+            Entry::TestSuite(runner),
         )
+    }
+
+    /// Why this plugin's running suite must stop now, if it must.
+    pub fn interruption(&self) -> Option<Interruption> {
+        suite_interrupted(&self.interrupt, &self.deadline)
     }
 
     fn spawn(

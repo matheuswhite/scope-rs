@@ -685,7 +685,10 @@ mod tests {
             local plugin = load_plugin([[
                 local M = {}
                 function M.test_one() end
-                function M.test_two() error("the suite was stopped by !test stop", 0) end
+                function M.test_two()
+                    STOPPING = true
+                    error("6: the suite was stopped by !test stop", 0)
+                end
                 function M.test_three() RAN_THREE = true end
                 function M.teardown_test() end
                 function M.teardown_suite(results) RESULTS = results end
@@ -694,7 +697,8 @@ mod tests {
 
             local out = drive(scope.test._run_suite, {
                 [":test.result"] = function(req) return { stopping = req[2] == 2 } end,
-            }, plugin, { "test_one", "test_two", "test_three" }, "the suite was stopped by !test stop")
+            }, plugin, { "test_one", "test_two", "test_three" }, "the suite was stopped by !test stop",
+               function() return STOPPING == true end)
 
             local sent = {}
             for _, req in ipairs(out.requests) do
@@ -710,7 +714,75 @@ mod tests {
     }
 
     #[test]
-    fn a_test_that_fails_on_its_own_while_the_suite_stops_stays_failed() {
+    fn a_test_that_fails_after_catching_the_stop_is_skipped() {
+        run(r#"
+            local plugin = load_plugin([[
+                local test = require("scope").test
+                local M = {}
+                function M.test_one()
+                    STOPPING = true
+                    local ok = pcall(error, "the suite was stopped by !test stop")
+                    test.assert(ok, "no reply")
+                end
+                function M.test_two() RAN_TWO = true end
+                function M.teardown_test() end
+                function M.teardown_suite(results) RESULTS = results end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {
+                [":test.result"] = function(req) return { stopping = true } end,
+            }, plugin, { "test_one", "test_two" }, "the suite was stopped by !test stop",
+               function() return STOPPING == true end)
+
+            local sent = {}
+            for _, req in ipairs(out.requests) do
+                table.insert(sent, req[2] .. " " .. req[3])
+            end
+            expect_eq(sent, { "1 skip", "2 skip" })
+            expect_eq(RAN_TWO, nil)
+            expect_eq(RESULTS.tests[1].message, "the suite was stopped by !test stop")
+        "#);
+    }
+
+    #[test]
+    fn a_stop_during_setup_suite_skips_the_suite_without_failing_it() {
+        run(r#"
+            local plugin = load_plugin([[
+                local M = {}
+                function M.setup_suite()
+                    STOPPING = true
+                    error("the suite was stopped by !test stop", 0)
+                end
+                function M.test_one() RAN = true end
+                function M.test_two() RAN = true end
+                function M.teardown_test() TORN_DOWN = true end
+                function M.teardown_suite(results) RESULTS = results end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {
+                [":test.result"] = function(req) return { stopping = true } end,
+            }, plugin, { "test_one", "test_two" }, "the suite was stopped by !test stop",
+               function() return STOPPING == true end)
+
+            local sent = {}
+            for _, req in ipairs(out.requests) do
+                table.insert(sent, req[2] .. " " .. req[3])
+            end
+            expect_eq(sent, { "1 skip", "2 skip" })
+            expect_eq({ RAN, TORN_DOWN }, {})
+            expect_eq({ RESULTS.ok, RESULTS.fail, RESULTS.skip }, { 0, 0, 2 })
+            expect_eq(RESULTS.tests[1].message, "the suite was stopped by !test stop")
+            expect_eq(RESULTS.tests[2].message, "not run: the suite was stopped")
+            for _, log in ipairs(out.logs) do
+                assert(not log:find("setup_suite", 1, true), log)
+            end
+        "#);
+    }
+
+    #[test]
+    fn a_test_that_failed_before_the_stop_stays_failed() {
         run(r#"
             local plugin = load_plugin([[
                 local M = {}

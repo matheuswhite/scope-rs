@@ -668,7 +668,7 @@ local function default_teardown_suite(results)
     end
 end
 
-local function run_test(plugin, fn_name, name, fixture, setup_test, stop_message)
+local function run_test(plugin, fn_name, name, fixture, setup_test, stop)
     local ok, err = pcall(setup_test, name, fixture)
     local label = name .. " (setup_test)"
 
@@ -677,9 +677,8 @@ local function run_test(plugin, fn_name, name, fixture, setup_test, stop_message
         label = name
     end
 
-    -- A test that `!test stop` interrupts is skipped, not failed.
-    if not ok and stop_message and tostring(err):find(stop_message, 1, true) then
-        err = setmetatable({ kind = "skip", msg = describe(err) }, Signal)
+    if not ok and stop.pending() then
+        err = setmetatable({ kind = "skip", msg = stop.message }, Signal)
     end
 
     local result = result_of(ok, err)
@@ -688,10 +687,11 @@ local function run_test(plugin, fn_name, name, fixture, setup_test, stop_message
     return result, reason(result, err)
 end
 
---- Runs `tests` and reports each result; `stop_message` is the error scope
---- raises in a test that `!test stop` interrupts.
-function M.test._run_suite(plugin, tests, stop_message)
+--- Runs `tests` and reports each result. A test that does not pass while
+--- `stopping()` is true is skipped, with `stop_message` as its message.
+function M.test._run_suite(plugin, tests, stop_message, stopping)
     local noop = function() end
+    local stop = { message = stop_message, pending = stopping or function() return false end }
     local setup_suite = plugin.setup_suite or noop
     local teardown_suite = plugin.teardown_suite or default_teardown_suite
     local setup_test = plugin.setup_test or noop
@@ -700,7 +700,10 @@ function M.test._run_suite(plugin, tests, stop_message)
 
     local ok, fixture = pcall(setup_suite)
     local suite_result, suite_reason
-    if not ok then
+    if not ok and stop.pending() then
+        suite_result, suite_reason = "skip", stop.message
+        fixture = nil
+    elseif not ok then
         suite_result = result_of(ok, fixture)
         if suite_result == "fail" then
             suite_reason = "not run: setup_suite failed"
@@ -732,7 +735,7 @@ function M.test._run_suite(plugin, tests, stop_message)
             result, message = "skip", "not run: the suite was stopped"
         elseif result == nil then
             request({ ":test.begin", index, timeout })
-            result, message = run_test(plugin, fn_name, name, fixture, setup_test, stop_message)
+            result, message = run_test(plugin, fn_name, name, fixture, setup_test, stop)
         end
 
         if request({ ":test.result", index, result }).stopping then

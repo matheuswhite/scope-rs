@@ -829,6 +829,16 @@ impl PluginEngine {
                     plugin.finished(method_id);
                 }
 
+                // A stopped or timed-out test must not reach the device again.
+                if data.talks_to_the_device()
+                    && suites.is_running_call(&plugin_name, method_id)
+                    && let Some(why) = plugin.interruption()
+                {
+                    plugin_list.insert(plugin_name.clone(), plugin);
+                    engine_gate.respond(method_id, PluginResponse::Raise(why.to_string()));
+                    continue;
+                }
+
                 let rsp = match data {
                     super::messages::PluginExternalRequest::SerialInfo => {
                         let (port, baudrate) = {
@@ -1055,8 +1065,9 @@ impl PluginEngine {
                                 outcome,
                             });
                         }
-                        let stopping =
-                            suites.stopping && suites.is_running_call(&plugin_name, method_id);
+                        let stopping = suites.is_running_call(&plugin_name, method_id)
+                            && (suites.stopping
+                                || private.interrupt.stop_suite.load(Ordering::Relaxed));
                         if stopping {
                             private.interrupt.stop_suite.store(false, Ordering::Relaxed);
                         }
@@ -2781,7 +2792,7 @@ return M
         assert_eq!(
             rig.report("[modem:test]"),
             [
-                "[modem:test] sleep: skipped: 6: the suite was stopped by !test stop",
+                "[modem:test] sleep: skipped: the suite was stopped by !test stop",
                 "[modem:test] [1/2] sleep: skip",
                 "[modem:test] the suite was stopped by !test stop",
                 "[modem:test] 0 passed, 0 failed, 2 skipped",
@@ -2907,6 +2918,183 @@ return M
                 "[modem:test] [1/2] stubborn: fail",
                 "[modem:test] [2/2] next: pass",
                 "[modem:test] 1 passed, 1 failed, 0 skipped",
+            ],
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    const CAUGHT_STOP_PLUGIN: &str = r#"
+local scope = require("scope")
+
+local M = { config = { send_prefix = "modem at" } }
+
+function M.setup_suite()
+    if SETUP_WAITS then
+        local ok = pcall(scope.serial.send_and_wait, "AT+SILENT", "OK", 60000)
+        scope.test.assert(ok, "no reply")
+    end
+end
+
+function M.test_waits()
+    local ok = pcall(scope.serial.send_and_wait, "AT+SILENT", "OK", 60000)
+    scope.test.assert(ok, "no reply")
+end
+
+function M.test_retries()
+    while true do
+        pcall(scope.serial.send_and_wait, "AT+SILENT", "OK", 3000)
+    end
+end
+
+function M.test_next() end
+
+return M
+"#;
+
+    fn stop_once_silent_is_sent(rig: &mut Rig) {
+        let silent = b"modem at AT+SILENT\r\n".to_vec();
+        rig.wait_until("AT+SILENT on the wire", |rig| rig.sent.contains(&silent));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+    }
+
+    fn outcomes(rig: &Rig) -> Vec<TestOutcome> {
+        rig.suite_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TestEvent::Result { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_test_that_fails_after_catching_the_stop_is_skipped() {
+        let mut rig = Rig::new("caught-stop");
+        rig.load("modem", CAUGHT_STOP_PLUGIN);
+
+        let (report, outcome) = mpsc::channel();
+        rig.send(PluginEngineCommand::RunTests {
+            args: vec!["modem".to_string(), "waits".to_string(), "next".to_string()],
+            report: Some(report),
+        });
+        stop_once_silent_is_sent(&mut rig);
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 2,
+                stopped: true,
+            })
+        );
+        assert_eq!(outcomes(&rig), [TestOutcome::Skip, TestOutcome::Skip]);
+    }
+
+    #[test]
+    fn a_stop_during_setup_suite_skips_the_suite() {
+        let mut rig = Rig::new("setup-stop");
+        rig.load(
+            "modem",
+            &CAUGHT_STOP_PLUGIN.replace("local M =", "SETUP_WAITS = true\nlocal M ="),
+        );
+
+        let (report, outcome) = mpsc::channel();
+        rig.send(PluginEngineCommand::RunTests {
+            args: vec!["modem".to_string(), "waits".to_string(), "next".to_string()],
+            report: Some(report),
+        });
+        stop_once_silent_is_sent(&mut rig);
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 2,
+                stopped: true,
+            })
+        );
+        rig.wait_for_log("passed,");
+        assert!(
+            !rig.seen
+                .iter()
+                .any(|line| line.contains("setup_suite failed")),
+            "{:#?}",
+            rig.seen
+        );
+    }
+
+    #[test]
+    fn a_test_that_retries_after_the_stop_sends_nothing_more() {
+        let mut rig = Rig::new("retry-stop");
+        rig.load("modem", CAUGHT_STOP_PLUGIN);
+
+        let (report, outcome) = mpsc::channel();
+        rig.send(PluginEngineCommand::RunTests {
+            args: vec!["modem".to_string(), "retries".to_string()],
+            report: Some(report),
+        });
+        stop_once_silent_is_sent(&mut rig);
+        let stopped_at = Instant::now();
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 1,
+                stopped: true,
+            })
+        );
+        assert!(stopped_at.elapsed() < Duration::from_secs(2));
+        while let Ok(sent) = rig.wire.try_recv() {
+            rig.sent.push(sent.message.clone());
+        }
+        assert_eq!(
+            rig.sent
+                .iter()
+                .filter(|sent| sent.ends_with(b"AT+SILENT\r\n"))
+                .count(),
+            1,
+            "{:?}",
+            rig.sent
+        );
+    }
+
+    #[test]
+    fn a_helper_module_named_scope_is_still_interrupted() {
+        let mut rig = Rig::new("helper-scope");
+        let lib = rig.tmp.path().join("plugins").join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(
+            lib.join("scope.lua"),
+            "local H = {}\nfunction H.spin() while true do end end\nreturn H\n",
+        )
+        .unwrap();
+        rig.load(
+            "spinner",
+            r#"
+local helper = require("lib.scope")
+local M = { config = { test_timeout = 200 } }
+function M.test_spin() helper.spin() end
+function M.test_next() end
+return M
+"#,
+        );
+
+        rig.test(&["spinner"]);
+        rig.wait_for_log("passed,");
+
+        assert_eq!(
+            rig.report("[spinner:test] [")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [
+                "[spinner:test] [1/2] spin: fail",
+                "[spinner:test] [2/2] next: pass"
             ],
             "{:#?}",
             rig.seen

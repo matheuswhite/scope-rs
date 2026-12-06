@@ -67,6 +67,21 @@ pub enum PluginExternalRequest {
     },
 }
 
+impl PluginExternalRequest {
+    /// Whether the request sends to the device or waits for what it sends.
+    pub fn talks_to_the_device(&self) -> bool {
+        matches!(
+            self,
+            Self::SerialSend { .. }
+                | Self::SerialRecv { .. }
+                | Self::RttSend { .. }
+                | Self::RttRecv { .. }
+                | Self::RttRead { .. }
+                | Self::SendAndWait { .. }
+        )
+    }
+}
+
 #[derive(Debug)]
 pub enum PluginInternalRequest {
     SysSleep {
