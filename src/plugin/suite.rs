@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 pub const TEST_PREFIX: &str = "test_";
 
-const USAGE: &str = "Usage: !test <plugin> [test ...] or !test <test> [test ...]";
-
 #[derive(Debug, PartialEq)]
 pub struct Selection {
     pub plugin: Arc<String>,
@@ -23,7 +21,10 @@ pub fn select(
     catalog: &[(Arc<String>, Vec<String>)],
 ) -> Result<Selection, String> {
     let Some(first) = args.first() else {
-        return Err(USAGE.to_string());
+        return Err(crate::inputs::help::problem(
+            "test",
+            "Missing the plugin or the tests",
+        ));
     };
 
     if let Some((plugin, tests)) = catalog.iter().find(|(name, _)| name.as_str() == first) {
@@ -246,7 +247,10 @@ mod tests {
 
     #[test]
     fn no_argument_prints_the_usage() {
-        assert_eq!(select(&[], &[]), Err(USAGE.to_string()));
+        assert_eq!(
+            select(&[], &[]),
+            Err("Missing the plugin or the tests (see !test --help)".to_string())
+        );
     }
 
     #[test]

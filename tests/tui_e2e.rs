@@ -1600,6 +1600,25 @@ fn help_lists_the_commands_and_a_plugin_s_commands() {
 }
 
 #[test]
+fn a_wrong_command_says_what_is_wrong_and_points_at_help() {
+    // Every command-bar error is "<what is wrong> (see !<cmd> --help)".
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_ready();
+
+    tui.type_text("!log");
+    tui.press_enter();
+    tui.wait_for("(see !log --help)", SETTLE);
+
+    tui.type_text("!serial foo");
+    tui.press_enter();
+    tui.wait_for("Unknown subcommand \"foo\" (see !serial --help)", SETTLE);
+
+    tui.type_text("!fliter x");
+    tui.press_enter();
+    tui.wait_for("did you mean !filter?", SETTLE);
+}
+
+#[test]
 fn plugin_install_rejects_reserved_name() {
     // `scope`/`shell` are the bundled stdlib names; installing one must error and
     // not be persisted.

@@ -112,6 +112,63 @@ pub fn is_help_request(command: &str, args: &[String]) -> bool {
     find(command).is_some() && matches!(args, [arg] if arg == "-h" || arg == "--help")
 }
 
+/// An error about a built-in command: what is wrong, then where to read how
+/// to use it. Every command-bar error has this shape, so none has to carry a
+/// usage line or a list of options of its own.
+pub fn problem(command: &str, what: impl std::fmt::Display) -> String {
+    format!("{what} (see !{command} --help)")
+}
+
+/// `!<plugin> ...` or `!help <name>` where `name` is no loaded plugin and no
+/// built-in command: a typo, or a plugin that was never loaded.
+pub fn unknown_name(name: &str) -> String {
+    match suggest(name) {
+        Some(command) => {
+            format!("Unknown command or plugin \"{name}\", did you mean !{command}? (see !help)")
+        }
+        None => format!("Unknown command or plugin \"{name}\" (see !help, !plugin list)"),
+    }
+}
+
+pub fn not_loaded(plugin: &str) -> String {
+    format!("Plugin \"{plugin}\" is not loaded (see !plugin list)")
+}
+
+pub fn no_such_command(plugin: &str, command: &str) -> String {
+    format!("Plugin \"{plugin}\" has no command \"{command}\" (see !help {plugin})")
+}
+
+/// The built-in command `name` is most likely a typo of, if any is close.
+pub fn suggest(name: &str) -> Option<&'static str> {
+    let (distance, command) = COMMANDS
+        .iter()
+        .map(|command| (edit_distance(name, command.name), command.name))
+        .min()?;
+
+    // Short names are one typo from many words, so they must be closer.
+    (distance <= 2 && distance < name.chars().count()).then_some(command)
+}
+
+/// Levenshtein distance, counting a swap of two letters as two edits.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b = b.chars().collect::<Vec<_>>();
+    let mut row = (0..=b.len()).collect::<Vec<_>>();
+
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            diagonal = above;
+        }
+    }
+
+    row[b.len()]
+}
+
 /// The lines `!help` prints: every command, one per line.
 pub fn overview() -> Vec<String> {
     let width = COMMANDS
@@ -230,6 +287,45 @@ mod tests {
         assert!(is_help_request("filter", &args(&["--help"])));
         assert!(is_help_request("rename", &args(&["-h"])));
         assert!(is_help_request("plugin", &args(&["--help"])));
+    }
+
+    #[test]
+    fn a_problem_says_what_is_wrong_and_where_to_read_more() {
+        assert_eq!(
+            problem("log", "Missing the level"),
+            "Missing the level (see !log --help)"
+        );
+        assert_eq!(
+            problem("rtt", format!("Invalid address \"{}\"", "zz")),
+            "Invalid address \"zz\" (see !rtt --help)"
+        );
+    }
+
+    #[test]
+    fn a_typo_of_a_command_is_corrected() {
+        assert_eq!(suggest("fliter"), Some("filter"));
+        assert_eq!(suggest("serail"), Some("serial"));
+        assert_eq!(suggest("plugn"), Some("plugin"));
+        assert_eq!(suggest("filter"), Some("filter"));
+    }
+
+    #[test]
+    fn a_name_that_resembles_no_command_is_not_corrected() {
+        assert_eq!(suggest("modem"), None);
+        assert_eq!(suggest("x"), None);
+        assert_eq!(suggest("quectel"), None);
+    }
+
+    #[test]
+    fn an_unknown_name_points_at_help_and_the_plugin_list() {
+        assert_eq!(
+            unknown_name("modem"),
+            "Unknown command or plugin \"modem\" (see !help, !plugin list)"
+        );
+        assert_eq!(
+            unknown_name("fliter"),
+            "Unknown command or plugin \"fliter\", did you mean !filter? (see !help)"
+        );
     }
 
     #[test]

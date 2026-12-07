@@ -1145,15 +1145,18 @@ impl InputsTask {
 
         let (address, size) = match command_line_split.len() {
             0 => {
-                error!(logger, "Please, specify the address to read from");
+                error!(logger, "{}", help::problem("rtt", "Missing address"));
                 return;
             }
             1 => {
                 let Ok(address) = Self::parse_address_argument(&command_line_split[0]) else {
                     error!(
                         logger,
-                        "Invalid address argument. Please, specify a valid hexadecimal or decimal number: {}",
-                        command_line_split[0]
+                        "{}",
+                        help::problem(
+                            "rtt",
+                            format!("Invalid address \"{}\"", command_line_split[0])
+                        )
                     );
                     return;
                 };
@@ -1164,28 +1167,35 @@ impl InputsTask {
                 let Ok(address) = Self::parse_address_argument(&command_line_split[0]) else {
                     error!(
                         logger,
-                        "Invalid address argument. Please, specify a valid hexadecimal or decimal number: {}",
-                        command_line_split[0]
+                        "{}",
+                        help::problem(
+                            "rtt",
+                            format!("Invalid address \"{}\"", command_line_split[0])
+                        )
                     );
                     return;
                 };
                 let Ok(size) = command_line_split[1].parse::<usize>() else {
                     error!(
                         logger,
-                        "Invalid size argument. Please, specify a valid decimal number: {}",
-                        command_line_split[1]
+                        "{}",
+                        help::problem("rtt", format!("Invalid size \"{}\"", command_line_split[1]))
                     );
                     return;
                 };
                 if size == 0 {
-                    error!(logger, "Size argument must be greater than 0: {}", size);
+                    error!(
+                        logger,
+                        "{}",
+                        help::problem("rtt", "The size must be greater than 0")
+                    );
                     return;
                 }
 
                 (address, size)
             }
             _ => {
-                error!(logger, "Too many arguments for RTT read command");
+                error!(logger, "{}", help::problem("rtt", "Too many arguments"));
                 return;
             }
         };
@@ -1199,7 +1209,8 @@ impl InputsTask {
         if command_line_split.len() < 2 {
             error!(
                 private.logger,
-                "Insufficient arguments for \"!flow\" command"
+                "{}",
+                help::problem("flow", "Missing the flow control")
             );
             return;
         }
@@ -1211,7 +1222,8 @@ impl InputsTask {
             _ => {
                 error!(
                     private.logger,
-                    "Invalid flow control. Please, chose one of these options: none, sw, hw"
+                    "{}",
+                    help::problem("flow", "Invalid flow control")
                 );
                 return;
             }
@@ -1241,7 +1253,11 @@ impl InputsTask {
         // The command line is split on whitespace, so the path is a single
         // token (paths with spaces aren't supported, like other `!` commands).
         let Some(path) = command_line_split.get(1) else {
-            error!(private.logger, "Usage: !send_file <path>");
+            error!(
+                private.logger,
+                "{}",
+                help::problem("send_file", "Missing the path")
+            );
             return;
         };
 
@@ -1277,7 +1293,8 @@ impl InputsTask {
                 if command_line_split.len() < 2 {
                     error!(
                         private.logger,
-                        "Please, use \"connect\" or \"disconnect\" subcommands"
+                        "{}",
+                        help::problem("serial", "Missing the subcommand")
                     );
                     return;
                 }
@@ -1306,7 +1323,14 @@ impl InputsTask {
                         }
                     },
                     _ => {
-                        error!(private.logger, "Invalid subcommand for serial");
+                        error!(
+                            private.logger,
+                            "{}",
+                            help::problem(
+                                "serial",
+                                format!("Unknown subcommand \"{}\"", command_line_split[1])
+                            )
+                        );
                     }
                 }
             }
@@ -1314,7 +1338,8 @@ impl InputsTask {
                 if command_line_split.len() < 2 {
                     error!(
                         private.logger,
-                        "Please, use \"connect\", \"disconnect\" or \"read\" subcommands"
+                        "{}",
+                        help::problem("rtt", "Missing the subcommand")
                     );
                     return;
                 }
@@ -1336,7 +1361,14 @@ impl InputsTask {
                         );
                     }
                     _ => {
-                        error!(private.logger, "Invalid subcommand for rtt");
+                        error!(
+                            private.logger,
+                            "{}",
+                            help::problem(
+                                "rtt",
+                                format!("Unknown subcommand \"{}\"", command_line_split[1])
+                            )
+                        );
                     }
                 }
             }
@@ -1356,7 +1388,11 @@ impl InputsTask {
             }
             "rename" => {
                 let Some(name) = command_line_split.get(1) else {
-                    error!(private.logger, "Usage: !rename <name>");
+                    error!(
+                        private.logger,
+                        "{}",
+                        help::problem("rename", "Missing the name")
+                    );
                     return;
                 };
 
@@ -1412,7 +1448,8 @@ impl InputsTask {
                 if command_line_split.len() < 3 {
                     error!(
                         private.logger,
-                        "Insufficient arguments for \"!log\" command"
+                        "{}",
+                        help::problem("log", "Missing the module and the level")
                     );
                     return;
                 }
@@ -1427,7 +1464,11 @@ impl InputsTask {
                     _ => {
                         error!(
                             private.logger,
-                            "Invalid log level. Please, choose one of these options: debug, info, success, warning, error"
+                            "{}",
+                            help::problem(
+                                "log",
+                                format!("Invalid log level \"{}\"", command_line_split[2])
+                            )
                         );
                         return;
                     }
@@ -1465,7 +1506,8 @@ impl InputsTask {
                 let Some(subcommand) = command_line_split.get(1).map(String::as_str) else {
                     error!(
                         private.logger,
-                        "Please, use \"load\", \"reload\", \"install\", \"uninstall\", \"list\" or \"unload\" subcommands"
+                        "{}",
+                        help::problem("plugin", "Missing the subcommand")
                     );
                     return;
                 };
@@ -1481,7 +1523,8 @@ impl InputsTask {
                 let Some(arg) = command_line_split.get(2).cloned() else {
                     error!(
                         private.logger,
-                        "Insufficient arguments for \"!plugin {}\" command", subcommand
+                        "{}",
+                        help::problem("plugin", format!("\"{}\" needs an argument", subcommand))
                     );
                     return;
                 };
@@ -1510,14 +1553,25 @@ impl InputsTask {
                     _ => {
                         error!(
                             private.logger,
-                            "Invalid command. Please, choose one of these options: load, reload, install, uninstall, list, unload"
+                            "{}",
+                            help::problem(
+                                "plugin",
+                                format!("Unknown subcommand \"{}\"", subcommand)
+                            )
                         );
                     }
                 }
             }
             _ => {
+                // `!<name>` alone: the commands of that plugin, or the error
+                // for a name that is neither a plugin nor a command.
                 if command_line_split.len() < 2 {
-                    error!(private.logger, "Insufficient arguments");
+                    let _ =
+                        private
+                            .plugin_engine_cmd_sender
+                            .send(PluginEngineCommand::PluginHelp {
+                                plugin_name: command_line_split[0].clone(),
+                            });
                     return;
                 }
 

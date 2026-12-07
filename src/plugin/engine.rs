@@ -21,6 +21,7 @@ use crate::{
         mpmc::{Consumer, Producer},
         task::{Shared, Task},
     },
+    inputs::help,
     interfaces::{
         InterfaceCommand, InterfaceShared, InterfaceType, rtt_if::RttCommand,
         serial_if::SerialCommand, sim_port::SIM_PORT,
@@ -241,7 +242,7 @@ impl PluginEngine {
                         log_level,
                     } => {
                         let Some(plugin) = plugin_list.get_mut(&plugin_name) else {
-                            error!(private.logger, "Plugin \"{}\" not loaded", plugin_name);
+                            error!(private.logger, "{}", help::not_loaded(&plugin_name));
                             continue 'plugin_engine_loop;
                         };
 
@@ -463,7 +464,7 @@ impl PluginEngine {
                     }
                     PluginEngineCommand::UnloadPlugin { plugin_name } => {
                         let Some(plugin) = plugin_list.get_mut(&plugin_name) else {
-                            error!(private.logger, "Plugin \"{}\" not loaded", plugin_name);
+                            error!(private.logger, "{}", help::not_loaded(&plugin_name));
                             continue 'plugin_engine_loop;
                         };
 
@@ -495,11 +496,7 @@ impl PluginEngine {
                     }
                     PluginEngineCommand::PluginHelp { plugin_name } => {
                         let Some(plugin) = plugin_list.get(&plugin_name) else {
-                            error!(
-                                private.logger,
-                                "No command or loaded plugin named \"{}\" (try !help, or !plugin list)",
-                                plugin_name
-                            );
+                            error!(private.logger, "{}", help::unknown_name(&plugin_name));
                             continue 'plugin_engine_loop;
                         };
 
@@ -511,7 +508,7 @@ impl PluginEngine {
                         options,
                     } => {
                         let Some(plugin) = plugin_list.get_mut(&plugin_name) else {
-                            error!(private.logger, "Plugin \"{}\" not loaded", plugin_name);
+                            error!(private.logger, "{}", help::unknown_name(&plugin_name));
                             continue 'plugin_engine_loop;
                         };
 
@@ -527,7 +524,8 @@ impl PluginEngine {
                         if !plugin.is_user_command_valid(&command) {
                             error!(
                                 private.logger,
-                                "Plugin \"{}\" doesn't have \"{}\" command", plugin_name, command
+                                "{}",
+                                help::no_such_command(&plugin_name, &command)
                             );
                             continue 'plugin_engine_loop;
                         }
@@ -3868,7 +3866,7 @@ return M
             plugin_name: "nope".to_string(),
         });
 
-        rig.wait_for_log("No command or loaded plugin named \"nope\"");
+        rig.wait_for_log("Unknown command or plugin \"nope\"");
     }
 
     #[test]
@@ -3907,5 +3905,43 @@ return M
             "{:#?}",
             rig.seen
         );
+    }
+
+    #[test]
+    fn a_missing_plugin_command_points_at_the_help_of_the_plugin() {
+        let mut rig = Rig::new("no-such-command");
+        rig.load("modem", WITH_COMMANDS);
+
+        rig.send(PluginEngineCommand::UserCommand {
+            plugin_name: "modem".to_string(),
+            command: "xyz".to_string(),
+            options: vec![],
+        });
+
+        rig.wait_for_log("Plugin \"modem\" has no command \"xyz\" (see !help modem)");
+    }
+
+    #[test]
+    fn a_typo_of_a_built_in_command_is_corrected() {
+        let mut rig = Rig::new("typo");
+
+        rig.send(PluginEngineCommand::UserCommand {
+            plugin_name: "fliter".to_string(),
+            command: "text".to_string(),
+            options: vec![],
+        });
+
+        rig.wait_for_log("Unknown command or plugin \"fliter\", did you mean !filter? (see !help)");
+    }
+
+    #[test]
+    fn a_plugin_that_is_not_loaded_points_at_the_plugin_list() {
+        let mut rig = Rig::new("not-loaded");
+
+        rig.send(PluginEngineCommand::UnloadPlugin {
+            plugin_name: "modem".to_string(),
+        });
+
+        rig.wait_for_log("Plugin \"modem\" is not loaded (see !plugin list)");
     }
 }
