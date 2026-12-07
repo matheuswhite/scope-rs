@@ -8,7 +8,7 @@ function M.on_load()
   M.shell = shell.new()
 
   if not M.shell:exist("west") then
-    log.err("west not found. Export it before enter in Scope")
+    log.error("west not found. Export it before enter in Scope")
     return false
   end
 

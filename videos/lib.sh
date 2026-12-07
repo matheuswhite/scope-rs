@@ -64,6 +64,54 @@ drain_port() {
     echo $! >"$WORK/drain.pid"
 }
 
+# Answer AT commands on the far end like a cellular modem with echo on. Every
+# 13th AT+CSQ has no signal, every 9th AT+CEREG? and 17th AT+COPS? fail a check.
+fake_modem() {
+    (
+        exec 3<>"$PORT_OUT"
+        local csq=0 cereg=0 cops=0 line reply
+        while IFS= read -r -u 3 line; do
+            line=${line%$'\r'}
+            case "$line" in
+            'AT+CPIN?') reply='+CPIN: READY' ;;
+            'AT+CSQ')
+                csq=$((csq + 1))
+                reply="+CSQ: $((18 + csq % 7)),99"
+                ((csq % 13)) || reply='+CSQ: 99,99'
+                ;;
+            'AT+CEREG?')
+                cereg=$((cereg + 1))
+                reply='+CEREG: 0,1'
+                ((cereg % 9)) || reply='+CEREG: 0,2'
+                ;;
+            'AT+COPS?')
+                cops=$((cops + 1))
+                reply='+COPS: 0,2,"00101",7'
+                ((cops % 17)) || reply='+COPS: 0,2,"00101",0'
+                ;;
+            *) reply='' ;;
+            esac
+            sleep "${MODEM_DELAY:-0.02}"
+            if [ -n "$reply" ]; then
+                printf '%s\r\n%s\r\nOK\r\n' "$line" "$reply" >&3
+            else
+                printf '%s\r\nERROR\r\n' "$line" >&3
+            fi
+        done
+    ) &
+    echo $! >"$WORK/modem.pid"
+}
+
+# Wait until TEXT (an extended regex) shows on screen, at most $2 seconds.
+wait_for() {
+    local tries=$((${2:-30} * 5))
+    until tmux capture-pane -t "$SESSION" -p | grep -qE "$1"; do
+        tries=$((tries - 1))
+        [ "$tries" -gt 0 ] || { echo "timed out waiting for: $1" >&2; return 1; }
+        sleep 0.2
+    done
+}
+
 # Inject text as a terminal bracketed paste — exactly what a terminal sends when
 # the user hits its paste shortcut — so it lands in scope's command bar.
 # Usage: paste_text "some text"

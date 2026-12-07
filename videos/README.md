@@ -40,5 +40,11 @@ make clean         # remove generated casts and gifs
 
 Create `NNN_name/steps.sh` and drive the session with the helpers from `lib.sh`
 (`send_line`, `press`, `repeat_key`, `feed`, `ansi_feed`, `invisibles_feed`,
-`kill_socat`, `spawn_socat`). End with `press Escape` to quit scope so the
-recording stops. Reference the resulting `NNN_name/video.gif` from the README.
+`kill_socat`, `spawn_socat`, `fake_modem`, `wait_for`). End with `press Escape`
+to quit scope so the recording stops. Reference the resulting
+`NNN_name/video.gif` from the README.
+
+`fake_modem` answers AT commands on the far end of the port, so a plugin's
+`send_and_wait` gets replies (the `016_test` demo runs a test suite against
+it); `wait_for` blocks until a pattern shows on screen, for steps that last as
+long as the app takes rather than a fixed sleep.

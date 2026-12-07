@@ -8,7 +8,7 @@ function M.on_load()
   M.shell = shell.new()
 
   if not M.shell:exist("idf.py") then
-    log.err("There isn't a command called idf.py. Export it before enter in Scope")
+    log.error("There isn't a command called idf.py. Export it before enter in Scope")
     return false
   end
 

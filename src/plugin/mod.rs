@@ -1,27 +1,88 @@
 pub mod bridge;
 pub mod engine;
 pub mod installed;
+pub mod line_waiter;
 pub mod messages;
 pub mod method_call;
 pub mod rx_lines;
 pub mod shell;
+pub mod stdlib;
+pub mod suite;
 
 use crate::infra::LogLevel;
 use crate::infra::logger::Logger;
 use crate::plugin::method_call::PluginMethodCallArgs;
-use bridge::PluginMethodCallGate;
-use method_call::PluginMethodCall;
-use mlua::{Function, IntoLuaMulti, Lua, LuaOptions, Table};
+use bridge::PluginEngineGate;
+use method_call::{Entry, PluginMethodCall, SuiteRunner};
+use mlua::{Function, IntoLua, IntoLuaMulti, Lua, LuaOptions, Table, Value};
+use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Flags the other tasks set to break into Lua code that never yields, such
+/// as an endless loop in a test: the plugin engine itself is stuck in it then.
+#[derive(Default)]
+pub struct PluginInterrupt {
+    /// Scope is exiting: the running suite stops at once.
+    pub exiting: AtomicBool,
+    /// `!test stop`: the running test is interrupted until its result is in.
+    pub stop_suite: AtomicBool,
+}
+
+pub const SUITE_STOPPED: &str = "the suite was stopped by !test stop";
+
+/// Why the running suite's Lua code must stop now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Interruption {
+    Exiting,
+    Stopped,
+    /// The test ran past its `config.test_timeout`, in ms.
+    TimedOut(u64),
+}
+
+impl Interruption {
+    /// Whether it also breaks into the runner in `scope.lua`: a stop or a
+    /// timeout ends only the test, so that the runner still reports it.
+    pub fn stops_the_runner(self) -> bool {
+        matches!(self, Self::Exiting)
+    }
+}
+
+impl fmt::Display for Interruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exiting => write!(f, "scope is exiting"),
+            Self::Stopped => write!(f, "{SUITE_STOPPED}"),
+            Self::TimedOut(ms) => write!(f, "the test ran past config.test_timeout ({ms} ms)"),
+        }
+    }
+}
+
+/// Where the running suite is, as its runner reports it.
+#[derive(Default)]
+struct TestState {
+    /// When the running test must end, and its `config.test_timeout` in ms.
+    deadline: Option<(Instant, u64)>,
+    /// In `setup_suite` or a test: `!test stop` never breaks into a teardown.
+    stoppable: bool,
+}
+
+type SharedTestState = Arc<Mutex<TestState>>;
 
 pub struct Plugin {
     name: Arc<String>,
     filepath: PathBuf,
     lua: Rc<Lua>,
     log_level: LogLevel,
-    index: u128,
+    /// The method calls this instance started that have not finished yet.
+    calls: HashSet<u64>,
+    interrupt: Arc<PluginInterrupt>,
+    test: SharedTestState,
+    scope_module: Arc<str>,
     unload_mode: PluginUnloadMode,
     logger: Logger,
 }
@@ -36,36 +97,67 @@ pub enum PluginUnloadMode {
 impl Plugin {
     /// `source_filepath` is where the plugin came from — it is stored as the
     /// plugin's identity and re-read on reload. `load_filepath` is where the
-    /// code is actually read from and whose directory is added to Lua's
+    /// code is actually read from and whose directory comes first in Lua's
     /// `package.path` (so `require("scope")` resolves against the `scope.lua`
-    /// sitting next to it). They differ when the engine copies the plugin into
-    /// the known plugins directory before loading it.
+    /// sitting next to it, not one in the working directory). They differ when
+    /// the engine copies the plugin into the known plugins directory before
+    /// loading it.
     pub fn new(
         name: Arc<String>,
         source_filepath: PathBuf,
         load_filepath: PathBuf,
         logger: Logger,
+        interrupt: Arc<PluginInterrupt>,
     ) -> Result<Self, String> {
         let lua = Lua::new_with(mlua::StdLib::ALL_SAFE, LuaOptions::default())
             .map_err(|err| err.to_string())?;
         let plugin_dir = load_filepath.parent().unwrap_or(Path::new("/"));
         let code = std::fs::read_to_string(&load_filepath).map_err(|err| err.to_string())?;
-        lua.load(format!(
-            "package.path = package.path .. ';{}/?.lua'",
-            plugin_dir.to_str().unwrap_or("")
-        ))
-        .exec()
-        .map_err(|err| err.to_string())?;
-        let plugin_table: Table = lua.load(code).eval().map_err(|err| err.to_string())?;
-        lua.globals()
-            .set("M", plugin_table)
+        let search = format!("{}/?.lua", plugin_dir.to_string_lossy());
+        // Lua names a required file "@" and the path entry, every "?" replaced.
+        let scope_module = format!("@{}", search.replace('?', "scope")).into();
+        {
+            let package: Table = lua
+                .globals()
+                .get("package")
+                .map_err(|err| err.to_string())?;
+            let path: String = package.get("path").map_err(|err| err.to_string())?;
+            package
+                .set("path", format!("{search};{path}"))
+                .map_err(|err| err.to_string())?;
+        }
+        let file = source_filepath
+            .file_name()
+            .map(|file| file.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{name}.lua"));
+        {
+            let returned: Value = lua
+                .load(code)
+                .set_name(format!("={file}"))
+                .eval()
+                .map_err(|err| err.to_string())?;
+            let Value::Table(plugin_table) = returned else {
+                return Err(format!(
+                    "{file}: the plugin must return its table (is \"return M\" missing at the end?)"
+                ));
+            };
+            lua.globals()
+                .set("M", plugin_table)
+                .map_err(|err| err.to_string())?;
+        }
+        lua.load(include_str!("plugin_setup.lua"))
+            .set_name("=scope")
+            .exec()
             .map_err(|err| err.to_string())?;
 
         Ok(Self {
             name,
             filepath: source_filepath,
             lua: Rc::new(lua),
-            index: 0,
+            calls: HashSet::new(),
+            interrupt,
+            test: SharedTestState::default(),
+            scope_module,
             log_level: LogLevel::Info,
             unload_mode: PluginUnloadMode::None,
             logger,
@@ -81,6 +173,38 @@ impl Plugin {
         let table: Table = self.lua.globals().get("M").unwrap();
 
         table.get::<_, Function>(fn_name).is_ok()
+    }
+
+    /// The plugin's `test_*` functions, in the order they are defined.
+    pub fn tests(&self) -> Vec<String> {
+        let table: Table = self.lua.globals().get("M").unwrap();
+        let mut tests = table
+            .pairs::<Value, Value>()
+            .filter_map(Result::ok)
+            .filter_map(|(key, value)| {
+                let (Value::String(key), Value::Function(function)) = (key, value) else {
+                    return None;
+                };
+                let name = key.to_str().ok()?;
+                let short = name.strip_prefix(suite::TEST_PREFIX)?;
+
+                (!short.is_empty()).then(|| (function.info().line_defined, name.to_string()))
+            })
+            .collect::<Vec<_>>();
+        tests.sort();
+
+        tests.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Whether the plugin asked, through `M.config.recv_as_string`, to get
+    /// received data as a Lua string instead of a list of bytes.
+    pub fn recv_as_string(&self) -> bool {
+        let table: Table = self.lua.globals().get("M").unwrap();
+
+        table
+            .get::<_, Table>("config")
+            .and_then(|config| config.get::<_, bool>("recv_as_string"))
+            .unwrap_or(false)
     }
 
     pub fn log_level(&self) -> LogLevel {
@@ -99,33 +223,166 @@ impl Plugin {
         self.unload_mode = mode;
     }
 
-    pub fn filepath(self) -> PathBuf {
-        self.filepath
+    pub fn name(&self) -> Arc<String> {
+        self.name.clone()
+    }
+
+    /// The file the plugin was loaded from, which a reload copies again.
+    pub fn source(&self) -> &Path {
+        &self.filepath
+    }
+
+    /// Arms the test's timeout and lets `!test stop` break into the test.
+    pub fn begin_test(&self, timeout_ms: Option<u64>) {
+        *self.test.lock().unwrap() = TestState {
+            deadline: timeout_ms.map(|ms| (Instant::now() + Duration::from_millis(ms), ms)),
+            stoppable: true,
+        };
+    }
+
+    /// Disarms the timeout: the teardown that runs next is never stopped.
+    pub fn end_test(&self) {
+        *self.test.lock().unwrap() = TestState::default();
+    }
+
+    /// Whether `!test stop` may break into the running suite now.
+    pub fn stoppable(&self) -> bool {
+        self.test.lock().unwrap().stoppable
+    }
+
+    /// The running test's timeout in ms, once its deadline has passed.
+    pub fn expired_test_timeout(&self, now: Instant) -> Option<u64> {
+        expired(&self.test.lock().unwrap(), now)
+    }
+
+    /// The keys of `M.config` scope does not know, sorted.
+    pub fn unknown_config_keys(&self) -> Vec<String> {
+        self.lua
+            .load(r#"return require("scope")._unknown_config_keys(M)"#)
+            .eval::<Vec<String>>()
+            .unwrap_or_default()
+    }
+
+    /// Whether the method call `method_id` was started by this instance and
+    /// still runs.
+    pub fn owns(&self, method_id: u64) -> bool {
+        self.calls.contains(&method_id)
+    }
+
+    pub fn finished(&mut self, method_id: u64) {
+        self.calls.remove(&method_id);
+    }
+
+    /// Gives up the method calls running now: their next request is refused.
+    pub fn disown_calls(&mut self) -> HashSet<u64> {
+        std::mem::take(&mut self.calls)
     }
 
     pub fn spawn_method_call(
         &mut self,
-        gate: PluginMethodCallGate,
+        gate: &mut PluginEngineGate,
         fn_name: &str,
         initial_args: impl for<'a> IntoLuaMulti<'a> + 'static,
         has_unpack: bool,
     ) {
+        let entry = if has_unpack {
+            Entry::Unpack
+        } else {
+            Entry::Args
+        };
+
+        self.spawn(gate, fn_name, initial_args, entry);
+    }
+
+    /// Runs `tests` (full `test_*` names) as a suite, and returns the id of the
+    /// method call running it.
+    pub fn spawn_test_suite(
+        &mut self,
+        gate: &mut PluginEngineGate,
+        tests: Vec<String>,
+    ) -> Option<u64> {
+        *self.test.lock().unwrap() = TestState {
+            deadline: None,
+            stoppable: true,
+        };
+        let interrupt = self.interrupt.clone();
+        let test = self.test.clone();
+        let runner = SuiteRunner {
+            interrupt: Arc::new(move || suite_interrupted(&interrupt, &test)),
+            scope_module: self.scope_module.clone(),
+        };
+        self.spawn(
+            gate,
+            "test",
+            (tests, SUITE_STOPPED),
+            Entry::TestSuite(runner),
+        )
+    }
+
+    /// Why this plugin's running suite must stop now, if it must.
+    pub fn interruption(&self) -> Option<Interruption> {
+        suite_interrupted(&self.interrupt, &self.test)
+    }
+
+    fn spawn(
+        &mut self,
+        engine_gate: &mut PluginEngineGate,
+        fn_name: &str,
+        initial_args: impl for<'a> IntoLuaMulti<'a> + 'static,
+        entry: Entry,
+    ) -> Option<u64> {
         if !matches!(self.unload_mode, PluginUnloadMode::None) {
-            return;
+            return None;
         }
 
+        let gate = engine_gate.new_method_call_gate();
+        let id = gate.id;
         PluginMethodCall::spawn(PluginMethodCallArgs {
             plugin_name: self.name.clone(),
             fn_name: fn_name.to_string(),
-            index: self.index,
             lua: self.lua.clone(),
             initial_args,
             gate,
             logger: self.logger.clone().with_id(fn_name.to_string()),
-            has_unpack,
+            entry,
         });
+        self.calls.insert(id);
 
-        self.index = self.index.overflowing_add_signed(1).0;
+        Some(id)
+    }
+}
+
+/// Why the running suite's Lua code must stop now, if it must. A stop or a
+/// timeout holds until the test's result is in, even if the test catches it.
+fn suite_interrupted(interrupt: &PluginInterrupt, test: &SharedTestState) -> Option<Interruption> {
+    if interrupt.exiting.load(Ordering::Relaxed) {
+        return Some(Interruption::Exiting);
+    }
+    let test = test.lock().unwrap();
+    if test.stoppable && interrupt.stop_suite.load(Ordering::Relaxed) {
+        return Some(Interruption::Stopped);
+    }
+    expired(&test, Instant::now()).map(Interruption::TimedOut)
+}
+
+fn expired(test: &TestState, now: Instant) -> Option<u64> {
+    test.deadline.and_then(|(at, ms)| (now >= at).then_some(ms))
+}
+
+/// Received bytes handed to a receive hook: a list of bytes, or a Lua string
+/// when the plugin set `M.config.recv_as_string`.
+pub struct RecvData {
+    pub bytes: Vec<u8>,
+    pub as_string: bool,
+}
+
+impl<'lua> IntoLua<'lua> for RecvData {
+    fn into_lua(self, lua: &'lua Lua) -> mlua::Result<Value<'lua>> {
+        if self.as_string {
+            lua.create_string(&self.bytes).map(Value::String)
+        } else {
+            self.bytes.into_lua(lua)
+        }
     }
 }
 
@@ -172,6 +429,115 @@ mod tests {
         print_table(lua);
     }
 
+    fn plugin_from(tag: &str, code: &str) -> Plugin {
+        let dir = std::env::temp_dir().join(format!("scope-plugin-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::stdlib::provision(&dir).unwrap();
+        let file = dir.join(format!("{tag}.lua"));
+        std::fs::write(&file, code).unwrap();
+
+        let plugin = Plugin::new(
+            Arc::new(tag.to_string()),
+            file.clone(),
+            file,
+            Logger::new("test".to_string()).0,
+            Arc::default(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        plugin.unwrap()
+    }
+
+    #[test]
+    fn tests_are_listed_in_definition_order() {
+        let plugin = plugin_from(
+            "order",
+            "local M = { test_ = 1 }\n\
+             function M.test_zeta() end\n\
+             function M.helper() end\n\
+             function M.test_alpha() end\n\
+             M.test_value = 3\n\
+             return M\n",
+        );
+
+        assert_eq!(plugin.tests(), ["test_zeta", "test_alpha"]);
+    }
+
+    #[test]
+    fn loading_gives_the_plugin_a_config_table_with_the_defaults() {
+        let plugin = plugin_from("config", "return {}");
+        let table: Table = plugin.lua.globals().get("M").unwrap();
+        let config: Table = table.get("config").unwrap();
+
+        assert_eq!(config.get::<_, u64>("default_timeout").unwrap(), 1000);
+        assert!(!plugin.recv_as_string());
+    }
+
+    #[test]
+    fn recv_as_string_follows_the_plugin_config() {
+        let plugin = plugin_from("as-string", "return { config = { recv_as_string = true } }");
+
+        assert!(plugin.recv_as_string());
+    }
+
+    #[test]
+    fn the_plugin_directory_comes_first_in_the_lua_path() {
+        let plugin = plugin_from("lua-path", "return {}");
+        let package: Table = plugin.lua.globals().get("package").unwrap();
+        let path: String = package.get("path").unwrap();
+        let dir = std::env::temp_dir().join("scope-plugin-test-lua-path");
+
+        assert!(
+            path.starts_with(&format!("{}/?.lua;", dir.to_string_lossy())),
+            "{path}"
+        );
+    }
+
+    #[test]
+    fn a_config_that_is_not_a_table_fails_the_load() {
+        let dir = std::env::temp_dir().join("scope-plugin-test-bad-config");
+        let _ = std::fs::remove_dir_all(&dir);
+        super::stdlib::provision(&dir).unwrap();
+        let file = dir.join("bad.lua");
+        std::fs::write(&file, "return { config = true }").unwrap();
+
+        let err = Plugin::new(
+            Arc::new("bad".to_string()),
+            file.clone(),
+            file,
+            Logger::new("test".to_string()).0,
+            Arc::default(),
+        )
+        .err()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            err.contains("M.config must be a table, not boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn recv_data_becomes_a_string_or_a_list_of_bytes() {
+        let lua = Lua::new();
+        let check = lua
+            .load("return function(data) return type(data), #data end")
+            .eval::<mlua::Function>()
+            .unwrap();
+        let call = |as_string| {
+            check
+                .call::<_, (String, usize)>(super::RecvData {
+                    bytes: b"OK\r\n".to_vec(),
+                    as_string,
+                })
+                .unwrap()
+        };
+
+        assert_eq!(call(true), ("string".to_string(), 4));
+        assert_eq!(call(false), ("table".to_string(), 4));
+    }
+
     #[test]
     fn test_plugin_new() {
         let _plugin = Plugin::new(
@@ -179,6 +545,7 @@ mod tests {
             PathBuf::from("plugins/echo.lua"),
             PathBuf::from("plugins/echo.lua"),
             Logger::new("test".to_string()).0,
+            Arc::default(),
         );
     }
 }

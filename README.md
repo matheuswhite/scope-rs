@@ -287,7 +287,7 @@ scope rtt MIMXRT1020 0 --addr 0x20200410               # or give the address you
 
 #### Auto Reconnect
 
-`Scope` has an auto-reconnect feature: when the serial port isn't available, it keeps trying to reconnect until the port comes back.
+`Scope` has an auto-reconnect feature: when the serial port isn't available, it keeps trying to reconnect until the port comes back. What you send meanwhile is dropped, not queued (`Scope` warns once): nothing typed while disconnected goes out when the port comes back.
 
 ![Reconnect gif](videos/005_reconnect/video.gif)
 
@@ -320,7 +320,7 @@ In headless mode:
 - **Scroll, search and copy are delegated to your terminal emulator** — they don't exist inside `Scope` here.
 - **Nothing is written to disk** — no session record, backup, or `!record`. Redirect stdout yourself if you want a capture.
 
-To reach the normal `Scope` commands (`!plugin`, `!connect`, `@tags`, `$hex`, history, …), press **`Ctrl+K`**: a blinking `> ` prompt (black on yellow) appears and incoming output is held back while you type. Press **Enter** to run the command (or **Esc** / an empty Enter to cancel) and return to the raw bridge. Every command available in the normal command bar works here. To **quit**, press **`Ctrl+K`** then **`Ctrl+Q`**, or run the **`!exit`** (alias `!quit`) command.
+To reach the normal `Scope` commands (`!plugin`, `!connect`, `@tags`, `$hex`, history, …), press **`Ctrl+K`**: a blinking `> ` prompt (black on yellow) appears and incoming output is held back while you type. Press **Enter** to run the command (or **Esc** / an empty Enter to cancel) and return to the raw bridge. Every command available in the normal command bar works here. To **quit**, press **`Ctrl+K`** then **`Ctrl+Q`**, or run the **`!exit`** (alias `!quit`) command. With stdout redirected (`scope --headless … | tee session.log`), the prompt is drawn on stderr instead, when that is still your terminal, so it stays out of the capture.
 
 > **Driving headless mode from an AI agent?** [`matheuswhite/scope-skill`](https://github.com/matheuswhite/scope-skill) is a Claude Code skill that wraps this bridge — it connects, sends text / `$hex` / `@tags` / commands, and reads the device's replies over serial or RTT, all without the TUI.
 
@@ -350,8 +350,12 @@ Anything typed on the command bar that starts with `!` is a command. A line with
 | `!plugin reload <file>` | Reload a plugin from a file. |
 | `!plugin install <file>` | Load a plugin **and** install it, so every subsequent `Scope` session auto-loads it. |
 | `!plugin uninstall <name>` | Uninstall a plugin: remove it from the auto-load set and delete its staged copy (a running instance stays loaded for the session — use `!plugin unload` to stop it now). |
-| `!plugin list` | List the installed (auto-loaded) plugins. |
+| `!plugin list` | List the loaded plugins and the installed (auto-loaded) ones. |
 | `!plugin unload <name>` | Unload a plugin by name (for this session; does not uninstall). |
+| `!test <plugin> [test ...]` | Run the plugin's tests (its `test_*` functions), or only the ones named, between its `setup_*`/`teardown_*` hooks. |
+| `!test <test> [test ...]` | Run the named tests in the loaded plugin that defines them (the `test_` prefix is optional). |
+| `!test` | List the loaded plugins that have tests. |
+| `!test stop` | Stop the running test suite, and drop the ones waiting for their turn. |
 | `!<plugin> <command> [args...]` | Call a command exported by a loaded plugin (see [Plugins](#plugins)). |
 
 ## Keyboard & Mouse Shortcuts
@@ -413,6 +417,8 @@ Global options (given before the command):
 | `-l, --latency <US>` | `100` | Polling latency in microseconds (clamped to `0..=100000`). |
 | `-n, --name <NAME>` | timestamp | Base name for the session record file. |
 | `--headless` | off | Run without the TUI as a raw terminal↔wire bridge (see [Headless mode](#headless-mode)). |
+| `--plugin <FILE>` | none | Load a Lua plugin at start-up, as `!plugin load` does. Repeat it to load several. |
+| `--test <SUITE>` | none | Run a test suite once connected, as `!test <SUITE>` does (e.g. `--test modem` or `--test "modem cops"`), then quit. The exit code is `0` when no test failed, `3` when one did and `4` when the suite did not run to its end; `1` (a failed start-up, e.g. a malformed `config.toml`) and `2` (a wrong argument) keep their meaning (see [Running a suite from the command line](plugins/README.md#running-a-suite-from-the-command-line)). |
 
 ## Configuration File
 
@@ -536,9 +542,13 @@ end
 return M
 ```
 
-Load a plugin with `!plugin load <file>` (and `!plugin reload <file>` / `!plugin unload <name>` to reload or unload it). To keep a plugin across sessions, use `!plugin install <file>`: it loads the plugin now and records it so every subsequent `Scope` session auto-loads it at start-up (see `!plugin list` to review the installed set, and `!plugin uninstall <name>` to remove one from it). To call one of your plugin's commands, type `!` followed by the plugin name, the command name and its arguments — for example `!echo hello`. Inside a plugin you can react to lifecycle and I/O events (`on_load`, `on_unload`, `on_serial_recv`/`on_serial_send`, `on_rtt_recv`/`on_rtt_send`) and interact with `Scope` and the target: connect/disconnect, send data, read RTT memory, print messages, run shell commands and more. For the full guide see the [Plugins Developer Guide](plugins/README.md).
+Load a plugin with `!plugin load <file>` (and `!plugin reload <file>` / `!plugin unload <name>` to reload or unload it). To keep a plugin across sessions, use `!plugin install <file>`: it loads the plugin now and records it so every subsequent `Scope` session auto-loads it at start-up (see `!plugin list` to review the installed set, and `!plugin uninstall <name>` to remove one from it). To call one of your plugin's commands, type `!` followed by the plugin name, the command name and its arguments — for example `!echo hello`. Inside a plugin you can react to lifecycle and I/O events (`on_load`, `on_unload`, `on_serial_recv`/`on_serial_send`, `on_rtt_recv`/`on_rtt_send`) and interact with `Scope` and the target: connect/disconnect, send data (or send a command and wait for its answer), read RTT memory, print messages, run shell commands and more. For the full guide see the [Plugins Developer Guide](plugins/README.md).
 
 ![Plugin usage](videos/011_plugin/video.gif)
+
+A plugin can also be a test suite for the device: its `test_*` functions run with `!test <plugin>` (or `scope --test` in CI), with asserts and an AT command codec in the standard library, while a panel in the corner of the TUI shows the suite's progress, one dot per test.
+
+![Test suite](videos/016_test/video.gif)
 
 ## Scope vs Others
 
