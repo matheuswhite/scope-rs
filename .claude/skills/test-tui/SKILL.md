@@ -89,7 +89,7 @@ sleep 0.6; sync; xxd /tmp/scope_capture.bin
 
 > **Gotchas**
 > - `cat /tmp/scope_b > file` block-buffers and looks empty — use `socat ... CREATE:file` instead.
-> - On **macOS the `serialport` crate cannot set baud rate via ioctl on a PTY**, so scope's writes may never reach the wire even though the TUI logs them. When the on-wire capture is empty for this reason, rely on the TUI's TX log render, which reflects the post-parse bytes. (A direct shell write `printf '\x41' > /tmp/scope_a` reaching the reader confirms the socat bridge itself works.)
+> - On **macOS a PTY refuses a baud rate** (`IOSSIOSPEED` fails with `ENOTTY`), so scope opens it without one and logs `refused the baud rate, as a pseudo-terminal does on macOS` (issue #274); traffic then flows as on Linux. To test without any port at all, use `scope serial sim 115200` with a simulator plugin (`plugins/modem_sim.lua`).
 
 ## 5. Verify what was RECEIVED (the RX path)
 

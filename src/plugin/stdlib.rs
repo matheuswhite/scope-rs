@@ -194,11 +194,17 @@ mod tests {
             local out = drive(function()
                 scope.serial.send("AT\r\n")
                 scope.rtt.send({ 0x41, 0x54 })
+                scope.sim.send("OK\r\n")
             end, {
                 [":serial.send"] = function() return {} end,
                 [":rtt.send"] = function() return {} end,
+                [":sim.send"] = function() return {} end,
             })
-            expect_eq(out.requests, { { ":serial.send", "AT\r\n" }, { ":rtt.send", { 0x41, 0x54 } } })
+            expect_eq(out.requests, {
+                { ":serial.send", "AT\r\n" },
+                { ":rtt.send", { 0x41, 0x54 } },
+                { ":sim.send", "OK\r\n" },
+            })
         "#);
     }
 
@@ -207,6 +213,8 @@ mod tests {
         run(r#"
             local ok, err = pcall(drive, function() scope.serial.send(42) end)
             assert(not ok and err:find("serial.send: the message must be a string or a list of bytes, not number"), err)
+            ok, err = pcall(drive, function() scope.sim.send(true) end)
+            assert(not ok and err:find("sim.send: the message must be a string or a list of bytes, not boolean"), err)
         "#);
     }
 

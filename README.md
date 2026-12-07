@@ -204,6 +204,8 @@ Data sent to the serial port always has a background to distinguish it from rece
 
 #### Freezing the output
 
+A line wider than the screen **wraps onto the next rows** instead of being cut at the edge (only the first row carries the timestamp), so there is no horizontal scrolling. Scrolling, the mouse wheel and `PageUp`/`PageDown` count screen rows, which lets you read a line taller than the screen row by row; selecting, copying, searching and bookmarks work on the line as a whole, so a selection that crosses wrapped rows is copied without any break added. A multi-line log message shows one row per line, without a trailing `\r\n`.
+
 While data is streaming in, the view follows the newest line. **Scroll up and the output freezes**: `PageUp`, the mouse wheel, or `Alt`+`PageUp` (`Ctrl` on Windows) to jump to the start of the history — the border switches from a **thick** to a **double** line to show the view is no longer live. New data keeps being received and recorded, it just doesn't move the screen, so you can read, select and copy in peace.
 
 To go **back to live**, press `Alt`+`PageDown` (`Ctrl`+`PageDown` on Windows) or simply scroll back down to the bottom; the border turns thick again and the view resumes following the newest line.
@@ -258,6 +260,12 @@ You can change the serial port and its baud rate while the tool is open. Type `!
 ![Setup serial port](videos/008_setup_serial/video.gif)
 
 You can also set hardware/software flow control with `!serial flow <none|sw|hw>` (flow control applies to serial only). When you don't want to type the interface name, the generic `!connect` and `!disconnect` commands act on whichever interface is currently active.
+
+#### Virtual ports and the simulated device
+
+A pseudo-terminal works as a serial port, such as the one `socat` creates to put a script behind a virtual port (`socat PTY,link=/tmp/vserial,raw,echo=0 EXEC:./device.py`), or an emulator's UART (QEMU's `-serial pty`): `scope serial /tmp/vserial 115200`. A pseudo-terminal has no baud rate; on macOS it refuses one, so `Scope` opens it without and says so.
+
+With no device at all, open the `sim` port: `scope serial sim 115200`, or `!serial connect sim 115200`. A plugin plays the device: it gets what `Scope` sends in `on_sim_recv` and answers with `sim.send`, which `Scope` receives as from a real port. This runs a test suite with no hardware, on every OS: see [Simulating a device](plugins/README.md#simulating-a-device).
 
 #### RTT Interface
 
@@ -356,6 +364,9 @@ Anything typed on the command bar that starts with `!` is a command. A line with
 | `!test <test> [test ...]` | Run the named tests in the loaded plugin that defines them (the `test_` prefix is optional). |
 | `!test` | List the loaded plugins that have tests. |
 | `!test stop` | Stop the running test suite, and drop the ones waiting for their turn. |
+| `!help` | List the built-in commands, one line each. |
+| `!help <command>` | The forms of one command. `!<command> -h` / `--help` does the same for any built-in (a bare `help` is not a request: `!filter help` greps for "help"). |
+| `!help <plugin>` | The commands of a loaded plugin (the functions of its table that are neither hooks, `on_*`, nor tests, `test_*`/`setup_*`/`teardown_*`), with the text of its `M.help` table, and the tests `!test` can run. `!<plugin> help` does the same unless the plugin defines a `help` function. |
 | `!<plugin> <command> [args...]` | Call a command exported by a loaded plugin (see [Plugins](#plugins)). |
 
 ## Keyboard & Mouse Shortcuts
@@ -390,7 +401,7 @@ Rows with a **Config action** name are remappable via the `[shortcuts]` table in
 | `Home` / `End` | Move the cursor to the start / end of the input. | — |
 | `Ctrl`+`Left` / `Ctrl`+`Right` (`Alt` on macOS) | Move the cursor one word left / right. | `word_left` / `word_right` |
 | `Backspace` / `Delete` | Delete the character before / at the cursor. | — |
-| Mouse wheel | Scroll the history (hold `Ctrl` to scroll horizontally). | — |
+| Mouse wheel | Scroll the history, three rows per notch. | — |
 | Mouse drag | Select text (copy it with `Ctrl`+`C`). | — |
 | Mouse right-click | Toggle a bookmark on the clicked line (navigate with `Tab` / `Shift`+`Tab`). | — |
 
@@ -402,7 +413,7 @@ Commands:
 
 | Command | Description |
 |---------|-------------|
-| `serial [<port>] [<baudrate>]` | Open a serial port (e.g. `scope serial COM3 115200`). |
+| `serial [<port>] [<baudrate>]` | Open a serial port (e.g. `scope serial COM3 115200`), or `sim`, a device simulated by a plugin (see [Virtual ports and the simulated device](#virtual-ports-and-the-simulated-device)). |
 | `rtt [<target>] [<channel>]` | Attach to an RTT target via `probe-rs` (e.g. `scope rtt STM32F303 0`). Options: `--elf <PATH>`, `--addr <ADDR>`, `--speed <KHZ>` — see [Finding the control block](#finding-the-control-block). |
 | `list [-v\|--verbose]` | List the available serial ports. |
 | `ble <name> <mtu>` | *(Not yet implemented.)* |

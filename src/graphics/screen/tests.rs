@@ -39,6 +39,9 @@ fn ids(buffer: &Buffer) -> Vec<u64> {
 /// right after a resize, before any line has landed.
 fn sized_screen(buffer: &Buffer, height: u16) -> Screen {
     let mut screen = Screen::default();
+    // A screen that follows the bottom would jump there on the resize; this one
+    // is meant to still be at the top, as if the lines landed after it.
+    screen.auto_scroll = false;
     screen.set_size(
         Rect {
             x: 0,
@@ -46,8 +49,9 @@ fn sized_screen(buffer: &Buffer, height: u16) -> Screen {
             width: 80,
             height,
         },
-        buffer.len(),
+        buffer,
     );
+    screen.auto_scroll = true;
     screen
 }
 
@@ -179,7 +183,7 @@ fn a_frozen_viewport_keeps_showing_the_same_lines() {
     assert!(screen.auto_scroll);
 
     // Scroll up into the middle of the history.
-    screen.scroll_vertical(-8, 13);
+    screen.scroll_vertical(-8, &buffer);
     assert!(!screen.auto_scroll);
     let frozen = visible(&screen, &buffer);
     assert_eq!(frozen.first().unwrap(), "L005");
@@ -526,22 +530,21 @@ fn navigation_cycles_through_bookmarks_by_id() {
     for line in [2usize, 10, 18] {
         screen.bookmarks.insert(ids[line]);
     }
-    let max_main_axis = buffer.len().saturating_sub(8);
 
     // Fresh (no current): anchor is the screen centre (line 4), so the
     // first Tab lands on the first bookmark below it.
-    screen.jump_to_next_bookmark(&buffer, max_main_axis);
+    screen.jump_to_next_bookmark(&buffer);
     assert_eq!(screen.current_bookmark, Some(ids[10]));
 
-    screen.jump_to_next_bookmark(&buffer, max_main_axis);
+    screen.jump_to_next_bookmark(&buffer);
     assert_eq!(screen.current_bookmark, Some(ids[18]));
 
     // Wrap around to the top.
-    screen.jump_to_next_bookmark(&buffer, max_main_axis);
+    screen.jump_to_next_bookmark(&buffer);
     assert_eq!(screen.current_bookmark, Some(ids[2]));
 
     // Shift+Tab steps back, wrapping to the bottom.
-    screen.jump_to_previous_bookmark(&buffer, max_main_axis);
+    screen.jump_to_previous_bookmark(&buffer);
     assert_eq!(screen.current_bookmark, Some(ids[18]));
 }
 
@@ -549,9 +552,8 @@ fn navigation_cycles_through_bookmarks_by_id() {
 fn navigation_is_a_no_op_without_bookmarks() {
     let buffer = full_buffer(20);
     let mut screen = sized_screen(&buffer, 10);
-    let max_main_axis = buffer.len().saturating_sub(8);
 
-    screen.jump_to_next_bookmark(&buffer, max_main_axis);
+    screen.jump_to_next_bookmark(&buffer);
     assert_eq!(screen.current_bookmark, None);
 }
 
@@ -697,4 +699,641 @@ fn display_mode_cycles_ascii_utf8_and_hex() {
 
     decoder.toggle_charset();
     assert_eq!(decoder.name(), "ASCII");
+}
+
+// ---------------------------------------------------------------------------
+// Long lines wrap onto further rows (issue #275). Scrolling, the mouse, search
+// and bookmarks all work on buffer lines, so these pin that a line shown on
+// several rows still maps back to itself and that the viewport crosses it one
+// row at a time without skipping or repeating one.
+// ---------------------------------------------------------------------------
+
+use crate::graphics::graphics_task::SaveStats;
+use crate::infra::LogLevel;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+/// The text width of the 80-column test screen: 80 minus the borders and the
+/// timestamp.
+const WIDTH: usize = 65;
+
+/// `n` characters that tell the rows apart: `a` for the first `WIDTH`, `b` for
+/// the next, and so on.
+fn long_text(n: usize) -> String {
+    (0..n)
+        .map(|i| (b'a' + (i / WIDTH) as u8 % 26) as char)
+        .collect()
+}
+
+/// Lines `L000`.. with the line at each index of `long` replaced by a text of
+/// the given length.
+fn buffer_with_long(total: usize, long: &[(usize, usize)]) -> Buffer {
+    let mut buffer = Buffer::new(total.max(1));
+    for i in 0..total {
+        let text = match long.iter().find(|(line, _)| *line == i) {
+            Some((_, len)) => long_text(*len),
+            None => format!("L{i:03}"),
+        };
+        push(&mut buffer, &text);
+    }
+    buffer
+}
+
+/// What the terminal shows for `screen`, one string per row, borders included.
+fn render(screen: &Screen, buffer: &Buffer) -> Vec<String> {
+    let backend = TestBackend::new(screen.size.width, screen.size.height);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let stats = SaveStats::new(0, "test.txt".to_string(), Color::Reset);
+    terminal
+        .draw(|frame| screen.draw(buffer, &stats, frame))
+        .expect("draw");
+
+    let rendered = terminal.backend().buffer();
+    (0..screen.size.height)
+        .map(|y| {
+            (0..screen.size.width)
+                .map(|x| rendered[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+/// The text of the content rows, without borders, the timestamp or trailing
+/// blanks.
+fn rows_text(screen: &Screen, buffer: &Buffer) -> Vec<String> {
+    let rows = render(screen, buffer);
+    rows[1..rows.len() - 1]
+        .iter()
+        .map(|row| {
+            row.chars()
+                .skip(Screen::CONTENT_OFFSET_X)
+                .take(WIDTH)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect()
+}
+
+fn total_rows(screen: &Screen, buffer: &Buffer) -> usize {
+    (0..buffer.len())
+        .map(|line| screen.rows_in(buffer, line))
+        .sum()
+}
+
+#[test]
+fn text_is_cut_into_rows_of_the_width() {
+    assert_eq!(Screen::wrap(0, 10), vec![(0, 0)]);
+    assert_eq!(Screen::wrap(10, 10), vec![(0, 10)]);
+    assert_eq!(Screen::wrap(11, 10), vec![(0, 10), (10, 11)]);
+    assert_eq!(Screen::wrap(25, 10), vec![(0, 10), (10, 20), (20, 25)]);
+}
+
+#[test]
+fn a_line_takes_as_many_rows_as_its_width_needs() {
+    let buffer = buffer_with_long(3, &[(1, WIDTH * 3 + 1)]);
+    let screen = sized_screen(&buffer, 10);
+
+    assert_eq!(screen.rows_in(&buffer, 0), 1);
+    assert_eq!(screen.rows_in(&buffer, 1), 4);
+    // A line of exactly the width still fits on one row.
+    let exact = buffer_with_long(1, &[(0, WIDTH)]);
+    assert_eq!(screen.rows_in(&exact, 0), 1);
+}
+
+#[test]
+fn a_long_line_is_drawn_on_consecutive_rows_with_one_timestamp() {
+    let buffer = buffer_with_long(2, &[(0, WIDTH * 2 + 3)]);
+    let screen = screen_on(&buffer, 10);
+    let rows = render(&screen, &buffer);
+
+    let text = rows_text(&screen, &buffer);
+    assert_eq!(text[0], "a".repeat(WIDTH));
+    assert_eq!(text[1], "b".repeat(WIDTH));
+    assert_eq!(text[2], "ccc");
+    assert_eq!(text[3], "L001");
+
+    // The timestamp is on the first row of the line only: the others are
+    // indented under the text.
+    let stamp = |row: &str| {
+        row.chars()
+            .skip(1)
+            .take(Screen::TIMESTAMP_WIDTH)
+            .collect::<String>()
+    };
+    assert!(stamp(&rows[1]).contains(':'));
+    assert!(stamp(&rows[2]).trim().is_empty());
+    assert!(stamp(&rows[3]).trim().is_empty());
+    assert!(stamp(&rows[4]).contains(':'));
+}
+
+#[test]
+fn nothing_is_cut_at_the_right_edge() {
+    // The whole point of #275: every character of a long line is on screen.
+    let text = (0..300)
+        .map(|i| char::from(b'0' + (i % 10) as u8))
+        .collect::<String>();
+    let mut buffer = Buffer::new(4);
+    push(&mut buffer, &text);
+    let screen = screen_on(&buffer, 12);
+
+    assert_eq!(rows_text(&screen, &buffer).concat(), text);
+}
+
+#[test]
+fn the_bottom_of_the_history_is_the_last_row_of_the_last_line() {
+    // 7 content rows; the last line wraps over 4, so 3 short lines fit above it.
+    let buffer = buffer_with_long(11, &[(10, WIDTH * 3 + 1)]);
+    let screen = screen_on(&buffer, 9);
+
+    assert_eq!(screen.max_scroll(&buffer), (7, 0));
+    assert_eq!(screen.top(), (7, 0));
+    let text = rows_text(&screen, &buffer);
+    assert_eq!(text.len(), 7);
+    assert_eq!(text[0], "L007");
+    assert_eq!(text[6], "d");
+}
+
+#[test]
+fn a_line_taller_than_the_screen_is_readable_to_its_end() {
+    // 20 rows in a 7-row pane: the viewport has to be able to start inside it.
+    let buffer = buffer_with_long(1, &[(0, WIDTH * 19 + 5)]);
+    let mut screen = screen_on(&buffer, 9);
+
+    assert_eq!(screen.max_scroll(&buffer), (0, 13));
+    let text = rows_text(&screen, &buffer);
+    assert_eq!(text.last().unwrap(), &"t".repeat(5));
+
+    // Scrolling up walks back through the line a row at a time.
+    screen.scroll_vertical(-3, &buffer);
+    assert_eq!(screen.top(), (0, 10));
+    assert!(!screen.auto_scroll);
+    assert_eq!(rows_text(&screen, &buffer)[0], "k".repeat(WIDTH));
+
+    // ... and the top of it is reachable.
+    screen.scroll_vertical(-100, &buffer);
+    assert_eq!(screen.top(), (0, 0));
+    assert_eq!(rows_text(&screen, &buffer)[0], "a".repeat(WIDTH));
+}
+
+#[test]
+fn scrolling_down_to_the_bottom_resumes_following_it() {
+    let buffer = buffer_with_long(1, &[(0, WIDTH * 19 + 5)]);
+    let mut screen = screen_on(&buffer, 9);
+    screen.scroll_vertical(-5, &buffer);
+    assert!(!screen.auto_scroll);
+
+    screen.scroll_vertical(3, &buffer);
+    assert!(!screen.auto_scroll, "two rows short of the bottom");
+
+    screen.scroll_vertical(50, &buffer);
+    assert_eq!(screen.top(), (0, 13), "never past the last row");
+    assert!(screen.auto_scroll);
+}
+
+#[test]
+fn scrolling_one_row_at_a_time_shows_every_row_exactly_once() {
+    // A mix of short and wrapped lines: from the top to the bottom the viewport
+    // moves `total - height` times, and each step reveals exactly one new row
+    // at the bottom — no row is skipped or shown twice.
+    let buffer = buffer_with_long(12, &[(2, WIDTH * 2 + 1), (5, WIDTH * 4), (11, WIDTH + 1)]);
+    let mut screen = sized_screen(&buffer, 9);
+    let height = 7;
+
+    let mut seen = rows_text(&screen, &buffer);
+    let mut steps = 0;
+    loop {
+        let before = screen.top();
+        screen.scroll_vertical(1, &buffer);
+        if screen.top() == before {
+            break;
+        }
+        steps += 1;
+        seen.push(rows_text(&screen, &buffer).pop().unwrap());
+    }
+
+    assert_eq!(steps, total_rows(&screen, &buffer) - height);
+    let expected = buffer
+        .iter()
+        .flat_map(|line| {
+            String::from_utf8_lossy(&line.message)
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(WIDTH)
+                .map(|chunk| chunk.iter().collect::<String>())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn scrolling_up_then_down_returns_to_the_same_place() {
+    let buffer = buffer_with_long(30, &[(3, WIDTH * 3), (9, WIDTH * 2 + 2), (20, WIDTH * 6)]);
+    let mut screen = screen_on(&buffer, 12);
+    screen.scroll_vertical(-17, &buffer);
+    let here = screen.top();
+
+    for step in [1, 2, 3, 7, 11] {
+        screen.scroll_vertical(-step, &buffer);
+        screen.scroll_vertical(step, &buffer);
+        assert_eq!(screen.top(), here, "up and down by {step}");
+    }
+}
+
+#[test]
+fn a_frozen_viewport_stays_put_while_wrapped_lines_rotate_out() {
+    // #218 with wrapped lines: eviction slides the viewport by lines, and the
+    // row inside the first line must survive it.
+    let mut buffer = Buffer::new(20);
+    for i in 0..20 {
+        push(
+            &mut buffer,
+            &if i % 3 == 0 {
+                long_text(WIDTH * 3)
+            } else {
+                format!("L{i:03}")
+            },
+        );
+    }
+    let mut screen = screen_on(&buffer, 9);
+    screen.scroll_vertical(-12, &buffer);
+    let (line, row) = screen.top();
+    let frozen = rows_text(&screen, &buffer);
+    assert!(
+        line >= 2,
+        "far enough from the top to survive two evictions"
+    );
+
+    push(&mut buffer, "N1");
+    push(&mut buffer, "N2");
+    screen.update_after_new_lines(&buffer);
+
+    assert_eq!(screen.top(), (line - 2, row));
+    assert_eq!(rows_text(&screen, &buffer), frozen);
+}
+
+#[test]
+fn the_row_is_dropped_with_the_line_that_was_evicted_under_it() {
+    let mut buffer = Buffer::new(6);
+    for _ in 0..6 {
+        push(&mut buffer, &long_text(WIDTH * 4));
+    }
+    let mut screen = sized_screen(&buffer, 9);
+    screen.update_after_new_lines(&buffer);
+    screen.disable_auto_scroll();
+    screen.set_top((0, 2));
+
+    push(&mut buffer, "N1");
+    screen.update_after_new_lines(&buffer);
+
+    assert_eq!(screen.top(), (0, 0));
+}
+
+#[test]
+fn auto_scroll_follows_a_wrapped_line_arriving() {
+    let mut buffer = buffer_with_long(10, &[]);
+    let mut screen = screen_on(&buffer, 9);
+
+    push(&mut buffer, &long_text(WIDTH * 3 + 1));
+    screen.update_after_new_lines(&buffer);
+
+    assert!(screen.auto_scroll);
+    assert_eq!(rows_text(&screen, &buffer).last().unwrap(), "d");
+    assert_eq!(screen.top(), screen.max_scroll(&buffer));
+}
+
+#[test]
+fn a_resize_that_changes_the_wrapping_keeps_the_viewport_valid() {
+    let buffer = buffer_with_long(20, &[(19, WIDTH * 2)]);
+    let mut screen = screen_on(&buffer, 9);
+    let wide = screen.max_scroll(&buffer);
+
+    // A narrower pane wraps the last line over more rows.
+    screen.set_size(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 30,
+            height: 9,
+        },
+        &buffer,
+    );
+
+    assert!(screen.max_scroll(&buffer) > wide);
+    assert_eq!(screen.top(), screen.max_scroll(&buffer));
+    assert!(screen.auto_scroll);
+}
+
+#[test]
+fn a_click_on_a_continuation_row_lands_on_its_line_and_column() {
+    let buffer = buffer_with_long(3, &[(1, WIDTH * 3)]);
+    let screen = screen_on(&buffer, 10);
+
+    // Row 0 is L000, rows 1..=3 are line 1; y is one lower for the border.
+    let on = |x: u16, y: u16| screen.locate(&buffer, &ScreenPosition { x, y });
+    assert_eq!(on(14, 1), BufferPosition { line: 0, column: 0 });
+    assert_eq!(on(14, 2), BufferPosition { line: 1, column: 0 });
+    assert_eq!(
+        on(19, 3),
+        BufferPosition {
+            line: 1,
+            column: WIDTH + 5
+        }
+    );
+    assert_eq!(
+        on(14, 4),
+        BufferPosition {
+            line: 1,
+            column: WIDTH * 2
+        }
+    );
+    assert_eq!(on(14, 5), BufferPosition { line: 2, column: 0 });
+    // Left of the text is the start of the row.
+    assert_eq!(
+        on(2, 3),
+        BufferPosition {
+            line: 1,
+            column: WIDTH
+        }
+    );
+}
+
+#[test]
+fn a_click_past_the_end_of_a_row_stays_on_that_row() {
+    let buffer = buffer_with_long(1, &[(0, WIDTH * 2)]);
+    let screen = screen_on(&buffer, 10);
+
+    // The terminal is 80 wide but the text stops at column 14 + WIDTH.
+    let first_row = screen.locate(&buffer, &ScreenPosition { x: 79, y: 1 });
+    assert_eq!(
+        first_row,
+        BufferPosition {
+            line: 0,
+            column: WIDTH
+        }
+    );
+}
+
+#[test]
+fn a_click_follows_the_viewport_into_a_line() {
+    let buffer = buffer_with_long(1, &[(0, WIDTH * 19)]);
+    let mut screen = screen_on(&buffer, 9);
+    screen.scroll_vertical(-4, &buffer);
+    let (line, row) = screen.top();
+
+    let top_row = screen.locate(&buffer, &ScreenPosition { x: 14, y: 1 });
+    assert_eq!(
+        top_row,
+        BufferPosition {
+            line,
+            column: row * WIDTH
+        }
+    );
+}
+
+#[test]
+fn a_click_below_the_last_line_is_past_the_buffer() {
+    let buffer = buffer_with_long(2, &[(0, WIDTH * 2)]);
+    let screen = screen_on(&buffer, 20);
+
+    // 3 rows of content: the 4th content row (y=4) is empty.
+    let below = screen.locate(&buffer, &ScreenPosition { x: 20, y: 6 });
+    assert!(below.line >= buffer.len());
+}
+
+#[test]
+fn selecting_across_wrapped_rows_copies_the_text_without_breaks() {
+    let buffer = buffer_with_long(2, &[(0, WIDTH * 3)]);
+    let mut screen = screen_on(&buffer, 10);
+
+    // From the 10th character of row 0 to the 5th of row 2.
+    screen.set_selection(&buffer, ScreenPosition { x: 14 + 10, y: 1 });
+    screen.set_selection_end(&buffer, ScreenPosition { x: 14 + 5, y: 3 });
+
+    let selection = screen.selection().expect("a selection");
+    let copied = buffer.get_selection_content(selection, ScreenDecoder::default());
+    let expected = long_text(WIDTH * 3)
+        .chars()
+        .skip(10)
+        .take(WIDTH * 2 + 5 - 10)
+        .collect::<String>();
+    assert_eq!(copied, expected);
+}
+
+#[test]
+fn a_selection_spanning_wrapped_rows_is_highlighted_on_all_of_them() {
+    let buffer = buffer_with_long(1, &[(0, WIDTH * 3)]);
+    let mut screen = screen_on(&buffer, 10);
+    screen.set_selection(&buffer, ScreenPosition { x: 14 + 62, y: 1 });
+    screen.set_selection_end(&buffer, ScreenPosition { x: 14 + 3, y: 2 });
+
+    let backend = TestBackend::new(80, 10);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let stats = SaveStats::new(0, "t".to_string(), Color::Reset);
+    terminal.draw(|f| screen.draw(&buffer, &stats, f)).unwrap();
+    let cells = terminal.backend().buffer();
+    let reversed = |x: u16, y: u16| {
+        cells[(x, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    };
+
+    // Row 0: only the tail from column 62; row 1: only up to column 3.
+    assert!(!reversed(14 + 61, 1));
+    assert!(reversed(14 + 62, 1));
+    assert!(reversed(14 + WIDTH as u16 - 1, 1));
+    assert!(reversed(14, 2));
+    assert!(reversed(14 + 2, 2));
+    assert!(!reversed(14 + 4, 2));
+}
+
+#[test]
+fn a_right_click_on_a_continuation_row_bookmarks_the_line() {
+    let buffer = buffer_with_long(3, &[(1, WIDTH * 3)]);
+    let ids = ids(&buffer);
+    let mut screen = screen_on(&buffer, 10);
+
+    screen.toggle_bookmark(&buffer, ScreenPosition { x: 20, y: 4 });
+
+    assert!(screen.bookmarks.contains(&ids[1]));
+    assert_eq!(screen.bookmarks.len(), 1);
+}
+
+#[test]
+fn a_search_hit_deep_in_a_long_line_is_brought_into_view() {
+    // 30 rows in a 7-row pane; the hit is on row 22.
+    let buffer = buffer_with_long(1, &[(0, WIDTH * 30)]);
+    let mut screen = sized_screen(&buffer, 9);
+    screen.change_mode_to_search("x".to_string(), true, false);
+    screen.mode_mut().add_entry(SearchHit {
+        position: BufferPosition {
+            line: 0,
+            column: WIDTH * 22 + 4,
+        },
+        line_id: 0,
+    });
+
+    screen.jump_to_current_search(&buffer);
+
+    let (_, row) = screen.top();
+    assert!(
+        (19..=22).contains(&row),
+        "row {row} must show row 22 centred"
+    );
+    assert!(!screen.auto_scroll);
+}
+
+#[test]
+fn search_jumps_cross_wrapped_lines() {
+    let buffer = buffer_with_long(10, &[(2, WIDTH * 3), (7, WIDTH * 2)]);
+    let mut screen = sized_screen(&buffer, 9);
+    screen.change_mode_to_search("x".to_string(), true, false);
+    for (line, column) in [(1, 0), (2, WIDTH * 2 + 1), (7, 3)] {
+        screen.mode_mut().add_entry(SearchHit {
+            position: BufferPosition { line, column },
+            line_id: line as u64,
+        });
+    }
+
+    screen.jump_to_next_search(&buffer);
+    assert_eq!(screen.search_indexes(), Some((1, 3)));
+    let (line, row) = screen.top();
+    assert!(line <= 2 && (line < 2 || row <= 2));
+
+    screen.jump_to_next_search(&buffer);
+    screen.jump_to_next_search(&buffer);
+    assert_eq!(screen.search_indexes(), Some((0, 3)), "wraps around");
+}
+
+#[test]
+fn bookmark_navigation_works_with_wrapped_lines() {
+    let buffer = buffer_with_long(20, &[(5, WIDTH * 4), (12, WIDTH * 3)]);
+    let ids = ids(&buffer);
+    let mut screen = sized_screen(&buffer, 10);
+    for line in [3usize, 12, 18] {
+        screen.bookmarks.insert(ids[line]);
+    }
+
+    // From the top the anchor is the pane centre, so the first Tab lands on the
+    // first bookmark below it.
+    screen.jump_to_next_bookmark(&buffer);
+    assert_eq!(screen.current_bookmark, Some(ids[12]));
+    assert!(screen.top() <= screen.max_scroll(&buffer));
+    screen.jump_to_next_bookmark(&buffer);
+    assert_eq!(screen.current_bookmark, Some(ids[18]));
+    screen.jump_to_previous_bookmark(&buffer);
+    assert_eq!(screen.current_bookmark, Some(ids[12]));
+    screen.jump_to_previous_bookmark(&buffer);
+    assert_eq!(screen.current_bookmark, Some(ids[3]));
+    assert!(screen.top() <= screen.max_scroll(&buffer));
+}
+
+#[test]
+fn jump_to_start_and_end_with_wrapped_lines() {
+    let buffer = buffer_with_long(15, &[(0, WIDTH * 3), (14, WIDTH * 3)]);
+    let mut screen = screen_on(&buffer, 9);
+    let bottom = screen.top();
+
+    screen.disable_auto_scroll();
+    screen.jump_to_start();
+    assert_eq!(screen.top(), (0, 0));
+
+    screen.jump_to_end(&buffer);
+    assert_eq!(screen.top(), bottom);
+    assert!(screen.auto_scroll);
+}
+
+#[test]
+fn a_page_scroll_never_skips_rows() {
+    let buffer = buffer_with_long(30, &[(4, WIDTH * 5), (13, WIDTH * 3), (22, WIDTH * 8)]);
+    let mut screen = screen_on(&buffer, 12);
+    let page = screen.size().height.saturating_sub(5) as isize;
+    screen.jump_to_start();
+    screen.disable_auto_scroll();
+
+    let before = rows_text(&screen, &buffer);
+    screen.scroll_vertical(page, &buffer);
+    let after = rows_text(&screen, &buffer);
+
+    // A page is smaller than the pane, so the two views overlap: the last rows
+    // of the first one are the first rows of the second.
+    let overlap = before.len() - page as usize;
+    assert_eq!(before[before.len() - overlap..], after[..overlap]);
+}
+
+#[test]
+fn a_log_line_does_not_show_its_break() {
+    // A multi-line log reaches the buffer as one line per piece, each but the
+    // last ending in `\r\n`; that ending must not be drawn.
+    let mut buffer = Buffer::new(4);
+    *&mut buffer += BufferLine::new_log(Local::now(), LogLevel::Info, b"first\r\n".to_vec());
+    *&mut buffer += BufferLine::new_log(Local::now(), LogLevel::Info, b"  second".to_vec());
+    let screen = screen_on(&buffer, 8);
+
+    let text = rows_text(&screen, &buffer);
+    assert_eq!(text[0], "first");
+    assert_eq!(text[1], "  second");
+}
+
+#[test]
+fn a_literal_break_in_the_middle_of_a_log_is_kept() {
+    // Only the ending the split adds is hidden: a quoted value like
+    // `"OK\r\n"` inside a message is data and stays visible.
+    let mut buffer = Buffer::new(2);
+    *&mut buffer += BufferLine::new_log(
+        Local::now(),
+        LogLevel::Info,
+        b"got \"OK\r\n\" back".to_vec(),
+    );
+    let screen = screen_on(&buffer, 8);
+
+    assert_eq!(rows_text(&screen, &buffer)[0], "got \"OK\\r\\n\" back");
+}
+
+#[test]
+fn a_long_log_line_wraps_and_a_hidden_level_takes_no_rows() {
+    let mut buffer = Buffer::new(4);
+    *&mut buffer += BufferLine::new_log(
+        Local::now(),
+        LogLevel::Debug,
+        long_text(WIDTH * 3).into_bytes(),
+    );
+    push(&mut buffer, "rx");
+    let mut screen = screen_on(&buffer, 10);
+
+    assert_eq!(screen.rows_in(&buffer, 0), 3);
+    assert_eq!(rows_text(&screen, &buffer).len(), 8);
+
+    screen.set_log_level(LogLevel::Error);
+    assert_eq!(screen.rows_in(&buffer, 0), 0, "hidden, so no rows");
+    assert_eq!(rows_text(&screen, &buffer)[0], "rx");
+}
+
+#[test]
+fn an_empty_buffer_and_a_tiny_pane_do_not_panic() {
+    let buffer = Buffer::new(4);
+    let mut screen = screen_on(&buffer, 9);
+    screen.scroll_vertical(-5, &buffer);
+    screen.scroll_vertical(5, &buffer);
+    screen.jump_to_start();
+    screen.jump_to_end(&buffer);
+    assert_eq!(screen.top(), (0, 0));
+    assert!(!screen.can_scroll(&buffer));
+    let _ = render(&screen, &buffer);
+
+    let buffer = buffer_with_long(3, &[(1, WIDTH * 3)]);
+    let mut tiny = Screen::default();
+    tiny.set_size(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 2,
+        },
+        &buffer,
+    );
+    tiny.scroll_vertical(-3, &buffer);
+    tiny.scroll_vertical(3, &buffer);
+    let _ = render(&tiny, &buffer);
 }

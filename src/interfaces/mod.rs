@@ -12,6 +12,7 @@ pub mod file_transfer;
 pub mod rtt_elf;
 pub mod rtt_if;
 pub mod serial_if;
+pub mod sim_port;
 
 pub type InterfaceTask = Task<InterfaceShared, InterfaceCommand>;
 

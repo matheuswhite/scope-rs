@@ -14,11 +14,6 @@
 //! These tests are Unix-only and spawn the built binary, so they are slower than
 //! the unit tests. Run them with:
 //!   cargo test --test tui_e2e
-//! The serial-RX test runs on Linux but is `#[ignore]`d on macOS: macOS sets the
-//! baud rate via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope
-//! can't open the virtual serial port there. On macOS run it explicitly (it will
-//! fail to connect) with:
-//!   cargo test --test tui_e2e -- --ignored
 
 #![cfg(unix)]
 
@@ -440,33 +435,17 @@ impl Tui {
         }
     }
 
-    /// Block until the TUI has finished its first render — the precondition for
-    /// injecting keystrokes — by waiting for the configured baud in the status bar.
-    ///
-    /// We deliberately do NOT wait for the "Connected at ..." serial log,
-    /// because whether it ever appears is platform-dependent: a PTY-backed port
-    /// connects on Linux but not on macOS, where setting the baud via the
-    /// IOSSIOSPEED ioctl fails with ENOTTY (the same limitation that gates the
-    /// macOS-only ignore on the RX test). The status bar is a portable,
-    /// connection-independent render signal. A live connection isn't needed here
-    /// anyway — the command bar parses and echoes input regardless of link
-    /// state, and the PTY buffers keystrokes so none are lost even if written
-    /// before crossterm starts reading.
+    /// Block until the first render by waiting for the baud in the status bar,
+    /// which (unlike `Connected at`) also shows for a port that never connects.
     fn wait_until_ready(&self) {
         self.wait_for("115200bps", READY);
     }
 
-    /// [`Self::wait_until_ready`], plus the start-up logs in the scrollback,
-    /// for tests that count its lines: `Connected at` on Linux, and on macOS,
-    /// where the port never connects, the "Not connected" of a typed line.
-    fn wait_until_settled(&mut self) {
+    /// [`Self::wait_until_ready`], plus the `Connected at` log, which lands
+    /// after the first render, for tests that count the scrollback's lines.
+    fn wait_until_settled(&self) {
         self.wait_until_ready();
-        if cfg!(target_os = "linux") {
-            self.wait_for("Connected at", READY);
-        } else {
-            self.send_line("settle");
-            self.wait_for("Not connected: messages are dropped", READY);
-        }
+        self.wait_for("Connected at", READY);
     }
 
     /// Headless counterpart of [`Self::wait_until_ready`]: press `Ctrl+K` until
@@ -624,6 +603,207 @@ fn a_frozen_viewport_keeps_its_lines_while_the_buffer_rotates() {
     // (Alt+PageDown) resumes following the newest line.
     tui.type_text("\x1b[6;3~"); // Alt+PageDown = jump_end
     tui.wait_for("NEW3", SETTLE);
+}
+
+/// A plugin whose commands only *log*: the long lines of the wrapping tests
+/// come from here, not from the wire. Typing (or pasting) KBs through the
+/// command bar and out to the virtual port depends on the PTY and on the runner's
+/// speed, which is not what these tests are about.
+const WRAPPER: &str = r#"local log = require("scope").log
+local M = {}
+
+local function line(tag, n)
+    local body = {}
+    for i = 1, n - #tag - 3 do
+        body[i] = tostring((i - 1) % 10)
+    end
+    return tag .. table.concat(body) .. "END"
+end
+
+function M.long(tag, n)
+    log.info(line(tag, tonumber(n)))
+end
+
+-- `count` lines, every 4th one long.
+function M.fill(count)
+    for i = 1, tonumber(count) do
+        if i % 4 == 0 then
+            log.info(line(string.format("W%03d-", i), 400))
+        else
+            log.info(string.format("L%03d", i))
+        end
+    end
+end
+
+return M
+"#;
+
+/// What every log line of [`WRAPPER`] starts with.
+const WRAPPER_PREFIX: &str = "[wrapper:long] ";
+
+fn wrapper_tui(config_toml: Option<&'static str>) -> Tui {
+    let tui = Tui::start_with(StartOpts {
+        config_toml,
+        installed_plugins: &[("wrapper", WRAPPER)],
+        ..Default::default()
+    });
+    tui.wait_until_settled();
+    tui.wait_for("wrapper", SETTLE);
+    tui
+}
+
+/// `n` characters that tell the rows apart, as [`WRAPPER`] builds them.
+fn long_line(tag: &str, n: usize) -> String {
+    let body = (0..n - tag.len() - 3)
+        .map(|i| char::from(b'0' + (i % 10) as u8))
+        .collect::<String>();
+    format!("{tag}{body}END")
+}
+
+/// The rendered text of the scrollback rows, with the border, the timestamp and
+/// the scrollbar column cut off, so the rows of a wrapped line read back as the
+/// line itself.
+fn scrollback_text(tui: &Tui) -> Vec<String> {
+    tui.scrollback_rows()
+        .iter()
+        .map(|row| row.chars().skip(13).collect::<String>())
+        .collect()
+}
+
+/// Waits until a scrollback row starts with `prefix`. `wait_for` would also
+/// match the command still sitting in the command bar.
+fn wait_for_row(tui: &Tui, prefix: &str) {
+    let deadline = Instant::now() + SETTLE;
+    while !scrollback_text(tui)
+        .iter()
+        .any(|row| row.starts_with(prefix))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no row starts with {prefix:?}.\n{}",
+            tui.screen()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_long_line_wraps_instead_of_being_cut_at_the_edge() {
+    // Issue #275: a line wider than the screen used to be cut at its right
+    // edge, with no way to read the rest short of copying it out.
+    let mut tui = wrapper_tui(None);
+
+    tui.send_line("!wrapper long wide- 400");
+    wait_for_row(&tui, WRAPPER_PREFIX);
+
+    let shown = scrollback_text(&tui)
+        .into_iter()
+        .filter(|row| !row.is_empty())
+        .collect::<Vec<_>>();
+    assert!(
+        shown
+            .concat()
+            .contains(&format!("{WRAPPER_PREFIX}{}", long_line("wide-", 400))),
+        "every character of the line must be on screen, wrapped.\n{}",
+        tui.screen()
+    );
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|row| row.starts_with(WRAPPER_PREFIX))
+            .count(),
+        1,
+        "only the first row starts the line"
+    );
+}
+
+#[test]
+fn a_wrapped_line_moves_by_rows_with_the_mouse_wheel() {
+    // The scroll is counted in screen rows, so a line over several rows is
+    // crossed row by row: one wheel notch (3 rows) shifts the view by exactly
+    // three rows, whether the rows belong to one line or to many.
+    let mut tui = wrapper_tui(None);
+
+    // 8 lines of 5 rows each overflow the 35-row pane.
+    for i in 0..8 {
+        tui.send_line(&format!("!wrapper long n{i}- 700"));
+    }
+    wait_for_row(&tui, &format!("{WRAPPER_PREFIX}n7-"));
+    let bottom = scrollback_text(&tui);
+
+    tui.type_text("\x1b[<64;20;10M"); // wheel up, SGR mouse report
+    let up = loop {
+        let now = scrollback_text(&tui);
+        if now != bottom {
+            break now;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        up[3..],
+        bottom[..bottom.len() - 3],
+        "one notch up must shift the view down by exactly three rows"
+    );
+
+    tui.type_text("\x1b[<65;20;10M"); // wheel down
+    let deadline = Instant::now() + SETTLE;
+    while scrollback_text(&tui) != bottom {
+        assert!(
+            Instant::now() < deadline,
+            "wheel down must return to the same rows.\n{}",
+            tui.screen()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_top_of_a_line_taller_than_the_screen_can_be_reached() {
+    // 40 rows of a 35-row pane: the line has to be readable from its start to
+    // its end, the viewport starting in the middle of it.
+    let mut tui = wrapper_tui(None);
+
+    tui.send_line("!wrapper long tall- 5800");
+    // The command typed has no `END`; only the line it logs does.
+    tui.wait_for("END", SETTLE);
+    assert!(
+        !tui.screen().contains("tall-"),
+        "the pane follows the bottom, so the start is above the viewport"
+    );
+
+    tui.type_text("\x1b[5~\x1b[5~"); // PageUp x2 reaches the start
+    tui.wait_for("tall-", SETTLE);
+}
+
+#[test]
+fn a_frozen_viewport_of_wrapped_lines_keeps_its_rows_while_the_buffer_rotates() {
+    // Issue #218 again, with lines of several rows: the viewport slides by
+    // buffer lines while it is frozen, and must land on the same rows.
+    let mut tui = wrapper_tui(Some("capacity = 100\n"));
+
+    tui.send_line("!wrapper fill 100");
+    wait_for_row(&tui, "[wrapper:fill] L099");
+
+    tui.type_text("\x1b[5~"); // PageUp
+    tui.type_text("\x1b[5~");
+    let title = tui.title_row();
+    tui.wait_for_ingest(&title, SETTLE);
+    let frozen = tui.scrollback_rows();
+    let title = tui.title_row();
+
+    for i in 1..=3 {
+        tui.send_line(&format!("!wrapper long NEW{i}- 20"));
+    }
+    tui.wait_for_ingest(&title, SETTLE);
+
+    assert_eq!(
+        tui.scrollback_rows(),
+        frozen,
+        "the frozen viewport moved while wrapped lines rotated out"
+    );
+
+    tui.type_text("\x1b[6;3~"); // Alt+PageDown = jump_end
+    wait_for_row(&tui, &format!("{WRAPPER_PREFIX}NEW3-"));
 }
 
 /// Injects three lines that do not match the test's search query, but only
@@ -1065,10 +1245,6 @@ fn scrollbar_thumb_reaches_both_ends() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn received_bytes_are_displayed() {
     let mut tui = Tui::start(&[]);
     tui.wait_until_ready();
@@ -1083,10 +1259,6 @@ fn received_bytes_are_displayed() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn ctrl_h_toggles_special_character_visibility() {
     let mut tui = Tui::start(&[]);
     tui.wait_until_ready();
@@ -1304,19 +1476,11 @@ fn recv_hooks_see_the_same_stream(headless: bool) {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn recv_hooks_in_the_tui() {
     recv_hooks_see_the_same_stream(false);
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS sets baud via the IOSSIOSPEED ioctl, which a PTY rejects with ENOTTY, so scope can't open the virtual serial port; Linux sets baud via termios and works"
-)]
 fn recv_hooks_in_headless() {
     recv_hooks_see_the_same_stream(true);
 }
@@ -1401,6 +1565,57 @@ fn plugin_list_shows_installed_set() {
     // The "Installed plugins:" prefix only comes from the list command's
     // non-empty branch (the name alone is already on screen from the install).
     tui.wait_for("Installed plugins:", SETTLE);
+}
+
+#[test]
+fn help_lists_the_commands_and_a_plugin_s_commands() {
+    // Issue #276: `!help` used to answer "Insufficient arguments".
+    let plugin_home = tempfile::tempdir().expect("plugin tempdir");
+    let plugin_path = plugin_home.path().join("helped.lua");
+    std::fs::write(
+        &plugin_path,
+        "local M = {}\nfunction M.reboot() end\nfunction M.on_load() end\nM.help = { reboot = 'Reboot it' }\nreturn M\n",
+    )
+    .expect("write plugin");
+
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_ready();
+
+    tui.type_text("!help");
+    tui.press_enter();
+    tui.wait_for("Commands (type them", SETTLE);
+    tui.wait_for("Stream a file", SETTLE);
+
+    tui.type_text("!plugin --help");
+    tui.press_enter();
+    tui.wait_for("!plugin uninstall <name>", SETTLE);
+
+    tui.type_text(&format!("!plugin load {}", plugin_path.to_str().unwrap()));
+    tui.press_enter();
+    tui.wait_for("loaded", SETTLE);
+
+    tui.type_text("!help helped");
+    tui.press_enter();
+    tui.wait_for("!helped reboot: Reboot it", SETTLE);
+}
+
+#[test]
+fn a_wrong_command_says_what_is_wrong_and_points_at_help() {
+    // Every command-bar error is "<what is wrong> (see !<cmd> --help)".
+    let mut tui = Tui::start(&[]);
+    tui.wait_until_ready();
+
+    tui.type_text("!log");
+    tui.press_enter();
+    tui.wait_for("(see !log --help)", SETTLE);
+
+    tui.type_text("!serial foo");
+    tui.press_enter();
+    tui.wait_for("Unknown subcommand \"foo\" (see !serial --help)", SETTLE);
+
+    tui.type_text("!fliter x");
+    tui.press_enter();
+    tui.wait_for("did you mean !filter?", SETTLE);
 }
 
 #[test]
@@ -1532,30 +1747,34 @@ fn a_message_sent_while_disconnected_is_dropped_with_one_warning() {
 /// job would: no terminal at all, stdin empty and stdout a pipe. Returns the
 /// exit code and stdout.
 fn run_ci_suite(plugin: &str, test: &str) -> (Option<i32>, String) {
+    run_ci(&[("ci", plugin)], test, &[])
+}
+
+/// [`run_ci_suite`] with every plugin of `plugins` (`name`, `lua_source`)
+/// loaded, and `serial_args` after `serial`.
+fn run_ci(plugins: &[(&str, &str)], test: &str, serial_args: &[&str]) -> (Option<i32>, String) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let suite = tmp.path().join("ci.lua");
-    std::fs::write(&suite, plugin).expect("write suite");
     let xdg = tmp.path().join("xdg");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scope"));
-    cmd.args([
-        "--headless",
-        "--plugin",
-        suite.to_str().unwrap(),
-        "--test",
-        test,
-        "serial",
-    ])
-    .current_dir(tmp.path())
-    .env("HOME", tmp.path())
-    .env("XDG_CONFIG_HOME", &xdg)
-    .env("XDG_DATA_HOME", xdg.join("data"))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.arg("--headless");
+    for (name, source) in plugins {
+        let path = tmp.path().join(format!("{name}.lua"));
+        std::fs::write(&path, source).expect("write plugin");
+        cmd.arg("--plugin").arg(path);
+    }
+    cmd.args(["--test", test, "serial"])
+        .args(serial_args)
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("XDG_DATA_HOME", xdg.join("data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // A new session has no controlling terminal, so scope cannot fall back
     // to /dev/tty for its keyboard, as on a CI runner.
     unsafe {
@@ -1610,6 +1829,52 @@ fn a_test_run_from_the_command_line_exits_with_the_suite_result() {
         stdout.contains("Test suite: 1 passed, 1 failed, 0 skipped"),
         "{stdout}"
     );
+}
+
+#[test]
+fn the_example_suite_passes_against_the_simulated_modem() {
+    let (code, stdout) = run_ci(
+        &[
+            ("modem_sim", include_str!("../plugins/modem_sim.lua")),
+            ("auto_test", include_str!("../plugins/auto_test.lua")),
+        ],
+        "auto_test",
+        &["sim", "115200"],
+    );
+
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("Connected at \"sim\" with 115200bps"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Test suite: 5 passed, 0 failed, 0 skipped"),
+        "{stdout}"
+    );
+}
+
+const SIM_ECHO: &str = r#"
+local scope = require("scope")
+local M = { config = { recv_as_string = true } }
+function M.on_sim_recv(data)
+    scope.sim.send("device got " .. data:gsub("[\r\n]", "") .. "\r\n")
+end
+return M
+"#;
+
+#[test]
+fn a_line_typed_on_the_sim_port_reaches_the_simulated_device() {
+    let mut tui = Tui::start_with(StartOpts {
+        port: Some("sim"),
+        installed_plugins: &[("sim_echo", SIM_ECHO)],
+        ..Default::default()
+    });
+    tui.wait_until_settled();
+    tui.wait_for("Plugin \"sim_echo\" loaded", READY);
+
+    tui.send_line("ping");
+
+    tui.wait_for("device got ping", SETTLE);
 }
 
 #[test]

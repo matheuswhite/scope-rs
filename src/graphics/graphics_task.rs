@@ -2,7 +2,9 @@ use super::Serialize;
 use crate::graphics::buffer::{Buffer, BufferLine, BufferPosition};
 use crate::graphics::message_filter::MessageFilter;
 use crate::graphics::palette::Palette;
-use crate::graphics::screen::{HexFormat, Screen, ScreenDecoder, ScreenPosition, SearchHit};
+use crate::graphics::screen::{
+    HexFormat, Screen, ScreenDecoder, ScreenPosition, SearchHit, trim_log_break,
+};
 use crate::graphics::special_char::{SpecialCharItem, ToSpecialChar};
 use crate::graphics::test_panel::{TestEvent, TestPanels};
 use crate::graphics::theme::{self, theme};
@@ -751,27 +753,19 @@ impl GraphicsTask {
                 match cmd {
                     GraphicsCommand::Redraw => { /* just to trigger a redraw */ }
                     GraphicsCommand::Click(start_pos) => {
-                        private.screen.set_selection(start_pos);
+                        private.screen.set_selection(&private.buffer, start_pos);
                     }
                     GraphicsCommand::Move(end_pos) => {
-                        private.screen.set_selection_end(end_pos);
+                        private.screen.set_selection_end(&private.buffer, end_pos);
                     }
                     GraphicsCommand::ToggleBookmark(pos) => {
                         private.screen.toggle_bookmark(&private.buffer, pos);
                     }
                     GraphicsCommand::NextBookmark => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private
-                            .screen
-                            .jump_to_next_bookmark(&private.buffer, max_main_axis as usize);
+                        private.screen.jump_to_next_bookmark(&private.buffer);
                     }
                     GraphicsCommand::PrevBookmark => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private
-                            .screen
-                            .jump_to_previous_bookmark(&private.buffer, max_main_axis as usize);
+                        private.screen.jump_to_previous_bookmark(&private.buffer);
                     }
                     GraphicsCommand::ToggleSpecialCharacters => {
                         private.screen.toggle_special_characters();
@@ -808,6 +802,7 @@ impl GraphicsTask {
                     }
                     GraphicsCommand::SetLogLevel(level) => {
                         private.system_log_level = level;
+                        private.screen.set_log_level(level);
                         success!(private.logger, "Log set to {:?}", level);
                     }
                     GraphicsCommand::SaveData => {
@@ -958,52 +953,38 @@ impl GraphicsTask {
                         private.buffer.clear();
                         private.full_buffer.clear();
                     }
-                    GraphicsCommand::ScrollLeft => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private.screen.scroll_horizontal(-3, max_main_axis as usize);
-                    }
-                    GraphicsCommand::ScrollRight => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private.screen.scroll_horizontal(3, max_main_axis as usize);
-                    }
+                    // Long lines wrap, so there is nothing to the side to scroll to.
+                    GraphicsCommand::ScrollLeft | GraphicsCommand::ScrollRight => {}
                     GraphicsCommand::ScrollUp(position) => {
                         if private.test_panels.scroll(position, -1) {
                             continue;
                         }
 
-                        let max_main_axis = Self::max_main_axis(&private);
-                        if max_main_axis > 0 {
+                        if private.screen.can_scroll(&private.buffer) {
                             private.screen.disable_auto_scroll();
                         }
 
-                        private.screen.scroll_vertical(-3, max_main_axis as usize);
+                        private.screen.scroll_vertical(-3, &private.buffer);
                     }
                     GraphicsCommand::ScrollDown(position) => {
                         if private.test_panels.scroll(position, 1) {
                             continue;
                         }
 
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private.screen.scroll_vertical(3, max_main_axis as usize);
+                        private.screen.scroll_vertical(3, &private.buffer);
                     }
                     GraphicsCommand::JumpToStart => {
-                        if Self::max_main_axis(&private) > 0 {
+                        if private.screen.can_scroll(&private.buffer) {
                             private.screen.disable_auto_scroll();
                         }
 
                         private.screen.jump_to_start();
                     }
                     GraphicsCommand::JumpToEnd => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private.screen.jump_to_end(max_main_axis as usize);
+                        private.screen.jump_to_end(&private.buffer);
                     }
                     GraphicsCommand::PageUp => {
-                        let max_main_axis = Self::max_main_axis(&private);
-                        if max_main_axis > 0 {
+                        if private.screen.can_scroll(&private.buffer) {
                             private.screen.disable_auto_scroll();
                         }
 
@@ -1011,31 +992,22 @@ impl GraphicsTask {
 
                         private
                             .screen
-                            .scroll_vertical(-page_height, max_main_axis as usize);
+                            .scroll_vertical(-page_height, &private.buffer);
                     }
                     GraphicsCommand::PageDown => {
-                        let max_main_axis = Self::max_main_axis(&private);
-                        if max_main_axis > 0 {
+                        if private.screen.can_scroll(&private.buffer) {
                             private.screen.disable_auto_scroll();
                         }
 
                         let page_height = private.screen.size().height.saturating_sub(5) as isize;
 
-                        private
-                            .screen
-                            .scroll_vertical(page_height, max_main_axis as usize);
+                        private.screen.scroll_vertical(page_height, &private.buffer);
                     }
                     GraphicsCommand::NextSearch => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private.screen.jump_to_next_search(max_main_axis as usize);
+                        private.screen.jump_to_next_search(&private.buffer);
                     }
                     GraphicsCommand::PrevSearch => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private
-                            .screen
-                            .jump_to_previous_search(max_main_axis as usize);
+                        private.screen.jump_to_previous_search(&private.buffer);
                     }
                     GraphicsCommand::SearchChange => {
                         let (search_buffer, is_case_sensitive, is_regex) = {
@@ -1058,9 +1030,7 @@ impl GraphicsTask {
                         );
                     }
                     GraphicsCommand::ChangeToNormalMode => {
-                        let max_main_axis = Self::max_main_axis(&private);
-
-                        private.screen.change_mode_to_normal(max_main_axis as usize);
+                        private.screen.change_mode_to_normal(&private.buffer);
                     }
                     GraphicsCommand::ChangeToSearchMode => {
                         let shared = private
@@ -1172,7 +1142,7 @@ impl GraphicsTask {
                             height: size.height.saturating_sub(Self::COMMAND_BAR_HEIGHT),
                             ..size
                         };
-                        private.screen.set_size(screen_size, private.buffer.len());
+                        private.screen.set_size(screen_size, &private.buffer);
 
                         let chunks = Layout::default()
                             .direction(Direction::Vertical)
@@ -1182,12 +1152,7 @@ impl GraphicsTask {
                             ])
                             .split(f.area());
 
-                        private.screen.draw(
-                            &private.buffer,
-                            &save_stats,
-                            f,
-                            private.system_log_level,
-                        );
+                        private.screen.draw(&private.buffer, &save_stats, f);
                         private.test_panels.draw(f, private.screen.size());
                         Self::draw_command_bar(
                             &private.inputs_shared,
@@ -1268,10 +1233,7 @@ impl GraphicsTask {
 
         Self::collect_search_hits(private);
 
-        let max_main_axis = Self::max_main_axis(private);
-        private
-            .screen
-            .jump_to_current_search(max_main_axis as usize);
+        private.screen.jump_to_current_search(&private.buffer);
     }
 
     /// Re-scans the buffer after new lines landed, leaving both the viewport and
@@ -1306,13 +1268,20 @@ impl GraphicsTask {
         for message in private.buffer.iter() {
             let line = message.line;
             let line_id = message.id;
-            let line_is_hex = message.level.is_none() && hex_display;
+            let is_log = message.level.is_some();
+            let line_is_hex = !is_log && hex_display;
             let line_decoder = if message.level.is_some() {
                 ScreenDecoder::utf8(decoder.hex_format())
             } else {
                 decoder
             };
             let message = line_decoder.plain_text(&message.message);
+            // What is not drawn cannot be a hit (see `trim_log_break`).
+            let message = if is_log {
+                trim_log_break(&message).to_string()
+            } else {
+                message
+            };
 
             // Same matcher and same `message` as `search_line`, so the columns
             // recorded here match the highlighted spans exactly (regex or not).
@@ -1323,13 +1292,6 @@ impl GraphicsTask {
                 });
             }
         }
-    }
-
-    fn max_main_axis(private: &GraphicsConnections) -> u16 {
-        let buffer_len = private.buffer.len() as u16;
-        let screen_height = private.screen.size().height.saturating_sub(2);
-
-        buffer_len.saturating_sub(screen_height)
     }
 }
 

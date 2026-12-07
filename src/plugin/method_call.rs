@@ -360,6 +360,7 @@ impl PluginMethodCall {
             }
             PluginResponse::Log
             | PluginResponse::SerialSend
+            | PluginResponse::SimSend
             | PluginResponse::RttSend
             | PluginResponse::SysSleep => {}
             PluginResponse::ReMatches { pattern } => {
