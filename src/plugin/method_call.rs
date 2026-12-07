@@ -353,8 +353,7 @@ impl PluginMethodCall {
                 return Err("Stopped: the plugin was unloaded".to_string());
             }
             PluginResponse::Raise(message) => return Self::raise(lua, message),
-            PluginResponse::TestBegin => {}
-            PluginResponse::TestResult { stopping } => {
+            PluginResponse::TestBegin { stopping } | PluginResponse::TestResult { stopping } => {
                 table
                     .set("stopping", stopping)
                     .map_err(|err| err.to_string())?;

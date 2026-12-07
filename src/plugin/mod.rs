@@ -62,8 +62,16 @@ impl fmt::Display for Interruption {
     }
 }
 
-/// When the running test must end, and its `config.test_timeout` in ms.
-pub type TestDeadline = Arc<Mutex<Option<(Instant, u64)>>>;
+/// Where the running suite is, as its runner reports it.
+#[derive(Default)]
+struct TestState {
+    /// When the running test must end, and its `config.test_timeout` in ms.
+    deadline: Option<(Instant, u64)>,
+    /// In `setup_suite` or a test: `!test stop` never breaks into a teardown.
+    stoppable: bool,
+}
+
+type SharedTestState = Arc<Mutex<TestState>>;
 
 pub struct Plugin {
     name: Arc<String>,
@@ -73,7 +81,7 @@ pub struct Plugin {
     /// The method calls this instance started that have not finished yet.
     calls: HashSet<u64>,
     interrupt: Arc<PluginInterrupt>,
-    deadline: TestDeadline,
+    test: SharedTestState,
     scope_module: Arc<str>,
     unload_mode: PluginUnloadMode,
     logger: Logger,
@@ -148,7 +156,7 @@ impl Plugin {
             lua: Rc::new(lua),
             calls: HashSet::new(),
             interrupt,
-            deadline: TestDeadline::default(),
+            test: SharedTestState::default(),
             scope_module,
             log_level: LogLevel::Info,
             unload_mode: PluginUnloadMode::None,
@@ -224,15 +232,27 @@ impl Plugin {
         &self.filepath
     }
 
-    /// Starts the running test's `config.test_timeout`, or clears it.
-    pub fn set_test_timeout(&self, timeout_ms: Option<u64>) {
-        *self.deadline.lock().unwrap() =
-            timeout_ms.map(|ms| (Instant::now() + Duration::from_millis(ms), ms));
+    /// Arms the test's timeout and lets `!test stop` break into the test.
+    pub fn begin_test(&self, timeout_ms: Option<u64>) {
+        *self.test.lock().unwrap() = TestState {
+            deadline: timeout_ms.map(|ms| (Instant::now() + Duration::from_millis(ms), ms)),
+            stoppable: true,
+        };
+    }
+
+    /// Disarms the timeout: the teardown that runs next is never stopped.
+    pub fn end_test(&self) {
+        *self.test.lock().unwrap() = TestState::default();
+    }
+
+    /// Whether `!test stop` may break into the running suite now.
+    pub fn stoppable(&self) -> bool {
+        self.test.lock().unwrap().stoppable
     }
 
     /// The running test's timeout in ms, once its deadline has passed.
     pub fn expired_test_timeout(&self, now: Instant) -> Option<u64> {
-        expired(&self.deadline, now)
+        expired(&self.test.lock().unwrap(), now)
     }
 
     /// The keys of `M.config` scope does not know, sorted.
@@ -281,10 +301,14 @@ impl Plugin {
         gate: &mut PluginEngineGate,
         tests: Vec<String>,
     ) -> Option<u64> {
+        *self.test.lock().unwrap() = TestState {
+            deadline: None,
+            stoppable: true,
+        };
         let interrupt = self.interrupt.clone();
-        let deadline = self.deadline.clone();
+        let test = self.test.clone();
         let runner = SuiteRunner {
-            interrupt: Arc::new(move || suite_interrupted(&interrupt, &deadline)),
+            interrupt: Arc::new(move || suite_interrupted(&interrupt, &test)),
             scope_module: self.scope_module.clone(),
         };
         self.spawn(
@@ -297,7 +321,7 @@ impl Plugin {
 
     /// Why this plugin's running suite must stop now, if it must.
     pub fn interruption(&self) -> Option<Interruption> {
-        suite_interrupted(&self.interrupt, &self.deadline)
+        suite_interrupted(&self.interrupt, &self.test)
     }
 
     fn spawn(
@@ -330,21 +354,19 @@ impl Plugin {
 
 /// Why the running suite's Lua code must stop now, if it must. A stop or a
 /// timeout holds until the test's result is in, even if the test catches it.
-fn suite_interrupted(interrupt: &PluginInterrupt, deadline: &TestDeadline) -> Option<Interruption> {
+fn suite_interrupted(interrupt: &PluginInterrupt, test: &SharedTestState) -> Option<Interruption> {
     if interrupt.exiting.load(Ordering::Relaxed) {
         return Some(Interruption::Exiting);
     }
-    if interrupt.stop_suite.load(Ordering::Relaxed) {
+    let test = test.lock().unwrap();
+    if test.stoppable && interrupt.stop_suite.load(Ordering::Relaxed) {
         return Some(Interruption::Stopped);
     }
-    expired(deadline, Instant::now()).map(Interruption::TimedOut)
+    expired(&test, Instant::now()).map(Interruption::TimedOut)
 }
 
-fn expired(deadline: &TestDeadline, now: Instant) -> Option<u64> {
-    deadline
-        .lock()
-        .unwrap()
-        .and_then(|(at, ms)| (now >= at).then_some(ms))
+fn expired(test: &TestState, now: Instant) -> Option<u64> {
+    test.deadline.and_then(|(at, ms)| (now >= at).then_some(ms))
 }
 
 /// Received bytes handed to a receive hook: a list of bytes, or a Lua string

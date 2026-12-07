@@ -550,6 +550,7 @@ impl PluginEngine {
                         if args == ["stop"] {
                             stop_suites(
                                 &mut suites,
+                                &plugin_list,
                                 &mut waits,
                                 [&mut interface_recv_reqs, &mut rtt_read_reqs],
                                 &engine_gate,
@@ -825,7 +826,7 @@ impl PluginEngine {
                     if suites.is_running_call(&plugin_name, method_id) {
                         suites.end(&private);
                         if let Some(plugin) = plugin_list.get(&plugin_name) {
-                            plugin.set_test_timeout(None);
+                            plugin.end_test();
                         }
                     }
                 }
@@ -1064,13 +1065,14 @@ impl PluginEngine {
                         }
                     },
                     PluginExternalRequest::TestBegin { timeout_ms } => {
-                        if suites.is_running_call(&plugin_name, method_id) {
-                            plugin.set_test_timeout(timeout_ms);
+                        let stopping = suites.take_stop(&plugin_name, method_id, &private);
+                        if suites.is_running_call(&plugin_name, method_id) && !stopping {
+                            plugin.begin_test(timeout_ms);
                         }
-                        Some(PluginResponse::TestBegin)
+                        Some(PluginResponse::TestBegin { stopping })
                     }
                     PluginExternalRequest::TestResult { index, outcome } => {
-                        plugin.set_test_timeout(None);
+                        plugin.end_test();
                         if suites.is_running_call(&plugin_name, method_id) {
                             match outcome {
                                 TestOutcome::Pass => suites.passed += 1,
@@ -1083,12 +1085,7 @@ impl PluginEngine {
                                 outcome,
                             });
                         }
-                        let stopping = suites.is_running_call(&plugin_name, method_id)
-                            && (suites.stopping
-                                || private.interrupt.stop_suite.load(Ordering::Relaxed));
-                        if stopping {
-                            private.interrupt.stop_suite.store(false, Ordering::Relaxed);
-                        }
+                        let stopping = suites.take_stop(&plugin_name, method_id, &private);
                         Some(PluginResponse::TestResult { stopping })
                     }
                     PluginExternalRequest::SendAndWait {
@@ -1578,6 +1575,20 @@ impl Suites {
             .collect()
     }
 
+    /// Whether the running call `method_id` of `plugin` must stop, taking a
+    /// `!test stop` whose command the engine has not handled yet.
+    fn take_stop(
+        &mut self,
+        plugin: &Arc<String>,
+        method_id: u64,
+        private: &PluginEngineConnections,
+    ) -> bool {
+        let stopping = self.is_running_call(plugin, method_id)
+            && (private.interrupt.stop_suite.swap(false, Ordering::Relaxed) || self.stopping);
+        self.stopping |= stopping;
+        stopping
+    }
+
     /// Ends the suites held for `plugin`'s reload, which an unload cancelled.
     fn drop_held(&mut self, plugin: &Arc<String>, private: &PluginEngineConnections) {
         let (dropped, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reloading)
@@ -1641,6 +1652,7 @@ fn stop_calls(
 /// `!test stop`: stops the running suite and drops the queued ones.
 fn stop_suites(
     suites: &mut Suites,
+    plugin_list: &HashMap<Arc<String>, Plugin>,
     waits: &mut WaitQueue<u64>,
     reqs: [&mut Vec<PluginMethodMessage<PluginExternalRequest>>; 2],
     gate: &PluginEngineGate,
@@ -1658,11 +1670,20 @@ fn stop_suites(
         .count();
 
     match &suites.running {
+        Some((plugin, _)) if suites.stopping => {
+            info!(
+                private.logger,
+                "The test suite of \"{}\" is already stopping", plugin
+            );
+        }
         Some((plugin, method_id)) => {
             suites.stopping = true;
-            cancel_calls(&HashSet::from([*method_id]), waits, reqs, gate, || {
-                PluginResponse::Raise(Interruption::Stopped.to_string())
-            });
+            // A teardown keeps its calls: the stop applies at the next test.
+            if plugin_list.get(plugin).is_some_and(Plugin::stoppable) {
+                cancel_calls(&HashSet::from([*method_id]), waits, reqs, gate, || {
+                    PluginResponse::Raise(Interruption::Stopped.to_string())
+                });
+            }
             info!(private.logger, "Stopping the test suite of \"{}\"", plugin);
         }
         None => {
@@ -3201,6 +3222,138 @@ return M
             rig.sent
                 .iter()
                 .filter(|sent| sent.ends_with(b"AT+SILENT\r\n"))
+                .count(),
+            1,
+            "{:?}",
+            rig.sent
+        );
+    }
+
+    const TEARDOWN_PLUGIN: &str = r#"
+local scope = require("scope")
+
+local M = { config = { send_prefix = "modem at" } }
+
+function M.test_first()
+    if SLEEPS then
+        scope.sys.sleep_ms(60000)
+    end
+end
+
+function M.test_second() end
+
+function M.TEARDOWN()
+    local restored = scope.serial.send_and_wait("AT+RESTORE", "OK", 5000) ~= nil
+    local attached = scope.serial.send_and_wait("AT+CGATT?", "OK", 5000) ~= nil
+    scope.log.info("restored: " .. tostring(restored) .. ", attached: " .. tostring(attached))
+end
+
+return M
+"#;
+
+    fn teardown_plugin(teardown: &str, first_sleeps: bool) -> String {
+        let plugin = TEARDOWN_PLUGIN.replace("TEARDOWN", teardown);
+        if first_sleeps {
+            plugin.replace("local M =", "SLEEPS = true\nlocal M =")
+        } else {
+            plugin
+        }
+    }
+
+    fn wait_for_restore(rig: &mut Rig) {
+        let restore = b"modem at AT+RESTORE\r\n".to_vec();
+        rig.wait_until("AT+RESTORE on the wire", |rig| rig.sent.contains(&restore));
+    }
+
+    fn answer_restore(rig: &Rig) {
+        rig.device.produce(Arc::new(TimedBytes {
+            timestamp: Local::now(),
+            message: b"uart:~$ modem at AT+RESTORE\r\nOK\r\n".to_vec(),
+        }));
+    }
+
+    #[test]
+    fn a_stop_command_handled_after_the_stop_took_effect_leaves_the_teardown_its_calls() {
+        let mut rig = Rig::new("late-stop");
+        rig.load("modem", &teardown_plugin("teardown_suite", true));
+
+        let outcome = run_with_report(&rig, "modem");
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        wait_for_restore(&mut rig);
+        rig.test(&["stop"]);
+        rig.wait_for_log("is already stopping");
+        answer_restore(&rig);
+        rig.wait_for_log("restored: true, attached: true");
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 2,
+                stopped: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_second_stop_leaves_the_teardown_its_calls() {
+        let mut rig = Rig::new("second-stop");
+        rig.load("modem", &teardown_plugin("teardown_suite", true));
+
+        let outcome = run_with_report(&rig, "modem");
+        std::thread::sleep(Duration::from_millis(100));
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+        wait_for_restore(&mut rig);
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+        rig.wait_for_log("is already stopping");
+        answer_restore(&rig);
+        rig.wait_for_log("restored: true, attached: true");
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 0,
+                failed: 0,
+                skipped: 2,
+                stopped: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_stop_during_a_teardown_lets_it_finish_and_runs_no_more_tests() {
+        let mut rig = Rig::new("teardown-stop");
+        rig.load("modem", &teardown_plugin("teardown_test", false));
+
+        let outcome = run_with_report(&rig, "modem");
+        wait_for_restore(&mut rig);
+        rig.interrupt.stop_suite.store(true, Ordering::Relaxed);
+        rig.test(&["stop"]);
+        rig.wait_for_log("Stopping the test suite");
+        answer_restore(&rig);
+        rig.wait_for_log("restored: true, attached: true");
+
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(10)),
+            Ok(super::SuiteReport::Finished {
+                passed: 1,
+                failed: 0,
+                skipped: 1,
+                stopped: true,
+            })
+        );
+        assert_eq!(outcomes(&rig), [TestOutcome::Pass, TestOutcome::Skip]);
+        while let Ok(sent) = rig.wire.try_recv() {
+            rig.sent.push(sent.message.clone());
+        }
+        assert_eq!(
+            rig.sent
+                .iter()
+                .filter(|sent| sent.ends_with(b"AT+RESTORE\r\n"))
                 .count(),
             1,
             "{:?}",

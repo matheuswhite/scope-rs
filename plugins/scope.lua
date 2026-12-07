@@ -731,11 +731,14 @@ function M.test._run_suite(plugin, tests, stop_message, stopping)
         local name = (fn_name:gsub("^test_", ""))
         local result, message = suite_result, suite_reason
 
+        if not stopped and result == nil then
+            stopped = request({ ":test.begin", index, timeout }).stopping
+            if not stopped then
+                result, message = run_test(plugin, fn_name, name, fixture, setup_test, stop)
+            end
+        end
         if stopped then
             result, message = "skip", "not run: the suite was stopped"
-        elseif result == nil then
-            request({ ":test.begin", index, timeout })
-            result, message = run_test(plugin, fn_name, name, fixture, setup_test, stop)
         end
 
         if request({ ":test.result", index, result }).stopping then

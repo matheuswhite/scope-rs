@@ -136,7 +136,10 @@ pub enum PluginResponse {
     Unloaded,
     /// Raise this as a Lua error where the call waits.
     Raise(String),
-    TestBegin,
+    TestBegin {
+        /// `!test stop` asked the suite to end: the test is not run.
+        stopping: bool,
+    },
     TestResult {
         /// `!test stop` asked the suite to end.
         stopping: bool,

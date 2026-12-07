@@ -714,6 +714,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_answered_at_test_begin_skips_the_test_and_its_teardown() {
+        run(r#"
+            local plugin = load_plugin([[
+                local M = {}
+                function M.test_one() end
+                function M.test_two() RAN_TWO = true end
+                function M.teardown_test() TORN_DOWN = (TORN_DOWN or 0) + 1 end
+                function M.teardown_suite(results) RESULTS = results end
+                return M
+            ]])
+
+            local out = drive(scope.test._run_suite, {
+                [":test.begin"] = function(req) return { stopping = req[2] == 2 } end,
+                [":test.result"] = function(req) return { stopping = req[2] == 2 } end,
+            }, plugin, { "test_one", "test_two" }, "the suite was stopped by !test stop")
+
+            local sent = {}
+            for _, req in ipairs(out.requests) do
+                local outcome = req[1] == ":test.result" and " " .. req[3] or ""
+                table.insert(sent, req[1] .. " " .. req[2] .. outcome)
+            end
+            expect_eq(sent, {
+                ":test.begin 1", ":test.result 1 pass", ":test.begin 2", ":test.result 2 skip",
+            })
+            expect_eq(RAN_TWO, nil)
+            expect_eq(TORN_DOWN, 1)
+            expect_eq({ RESULTS.ok, RESULTS.fail, RESULTS.skip }, { 1, 0, 1 })
+            expect_eq(RESULTS.tests[2].message, "not run: the suite was stopped")
+            expect_eq(out.logs[#out.logs], "warning: the suite was stopped by !test stop")
+        "#);
+    }
+
+    #[test]
     fn a_test_that_fails_after_catching_the_stop_is_skipped() {
         run(r#"
             local plugin = load_plugin([[
