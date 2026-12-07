@@ -437,19 +437,6 @@ impl Tui {
 
     /// Block until the first render by waiting for the baud in the status bar,
     /// which (unlike `Connected at`) also shows for a port that never connects.
-    /// Reads and discards whatever scope writes to the virtual port, as a real
-    /// device would. Without it the PTY's buffer fills after a few KB of long
-    /// lines; where the port connects (Linux, and macOS since the PTY fix) the
-    /// write then fails and a `Cannot send` log lands in the middle of the test,
-    /// shifting the view it is measuring.
-    fn drain_device(&self) {
-        let mut wire = self.serial.master.try_clone().expect("clone the wire");
-        thread::spawn(move || {
-            let mut sink = [0u8; 4096];
-            while matches!(wire.read(&mut sink), Ok(n) if n > 0) {}
-        });
-    }
-
     fn wait_until_ready(&self) {
         self.wait_for("115200bps", READY);
     }
@@ -618,8 +605,54 @@ fn a_frozen_viewport_keeps_its_lines_while_the_buffer_rotates() {
     tui.wait_for("NEW3", SETTLE);
 }
 
-/// A line whose text is `n` characters long and tells its rows apart: digits
-/// counting up, ending in `END`.
+/// A plugin whose commands only *log*: the long lines of the wrapping tests
+/// come from here, not from the wire. Typing (or pasting) KBs through the
+/// command bar and out to the virtual port depends on the PTY and on the runner's
+/// speed, which is not what these tests are about.
+const WRAPPER: &str = r#"local log = require("scope").log
+local M = {}
+
+local function line(tag, n)
+    local body = {}
+    for i = 1, n - #tag - 3 do
+        body[i] = tostring((i - 1) % 10)
+    end
+    return tag .. table.concat(body) .. "END"
+end
+
+function M.long(tag, n)
+    log.info(line(tag, tonumber(n)))
+end
+
+-- `count` lines, every 4th one long.
+function M.fill(count)
+    for i = 1, tonumber(count) do
+        if i % 4 == 0 then
+            log.info(line(string.format("W%03d-", i), 400))
+        else
+            log.info(string.format("L%03d", i))
+        end
+    end
+end
+
+return M
+"#;
+
+/// What every log line of [`WRAPPER`] starts with.
+const WRAPPER_PREFIX: &str = "[wrapper:long] ";
+
+fn wrapper_tui(config_toml: Option<&'static str>) -> Tui {
+    let tui = Tui::start_with(StartOpts {
+        config_toml,
+        installed_plugins: &[("wrapper", WRAPPER)],
+        ..Default::default()
+    });
+    tui.wait_until_settled();
+    tui.wait_for("wrapper", SETTLE);
+    tui
+}
+
+/// `n` characters that tell the rows apart, as [`WRAPPER`] builds them.
 fn long_line(tag: &str, n: usize) -> String {
     let body = (0..n - tag.len() - 3)
         .map(|i| char::from(b'0' + (i % 10) as u8))
@@ -637,31 +670,49 @@ fn scrollback_text(tui: &Tui) -> Vec<String> {
         .collect()
 }
 
+/// Waits until a scrollback row starts with `prefix`. `wait_for` would also
+/// match the command still sitting in the command bar.
+fn wait_for_row(tui: &Tui, prefix: &str) {
+    let deadline = Instant::now() + SETTLE;
+    while !scrollback_text(tui)
+        .iter()
+        .any(|row| row.starts_with(prefix))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no row starts with {prefix:?}.\n{}",
+            tui.screen()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn a_long_line_wraps_instead_of_being_cut_at_the_edge() {
     // Issue #275: a line wider than the screen used to be cut at its right
     // edge, with no way to read the rest short of copying it out.
-    let mut tui = Tui::start(&[]);
-    tui.wait_until_settled();
-    tui.drain_device();
+    let mut tui = wrapper_tui(None);
 
-    let line = long_line("wide-", 400);
-    tui.send_line(&line);
-    tui.wait_for("END", SETTLE);
+    tui.send_line("!wrapper long wide- 400");
+    wait_for_row(&tui, WRAPPER_PREFIX);
 
-    // The sent line is shown with its `\r\n` ending, which wraps with the rest.
     let shown = scrollback_text(&tui)
         .into_iter()
         .filter(|row| !row.is_empty())
         .collect::<Vec<_>>();
-    let joined = shown.concat();
     assert!(
-        joined.contains(&format!("{line}\\r\\n")),
+        shown
+            .concat()
+            .contains(&format!("{WRAPPER_PREFIX}{}", long_line("wide-", 400))),
         "every character of the line must be on screen, wrapped.\n{}",
         tui.screen()
     );
-    assert!(
-        shown.iter().filter(|row| row.starts_with("wide-")).count() == 1,
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|row| row.starts_with(WRAPPER_PREFIX))
+            .count(),
+        1,
         "only the first row starts the line"
     );
 }
@@ -671,27 +722,13 @@ fn a_wrapped_line_moves_by_rows_with_the_mouse_wheel() {
     // The scroll is counted in screen rows, so a line over several rows is
     // crossed row by row: one wheel notch (3 rows) shifts the view by exactly
     // three rows, whether the rows belong to one line or to many.
-    let mut tui = Tui::start(&[]);
-    tui.wait_until_settled();
-    tui.drain_device();
+    let mut tui = wrapper_tui(None);
 
     // 8 lines of 5 rows each overflow the 35-row pane.
     for i in 0..8 {
-        tui.send_line(&long_line(&format!("n{i}-"), 700));
+        tui.send_line(&format!("!wrapper long n{i}- 700"));
     }
-    // Not `wait_for("n7-")`: that also matches the text still in the command bar.
-    let deadline = Instant::now() + SETTLE;
-    while !scrollback_text(&tui)
-        .iter()
-        .any(|row| row.starts_with("n7-"))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "n7 never landed.\n{}",
-            tui.screen()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_row(&tui, &format!("{WRAPPER_PREFIX}n7-"));
     let bottom = scrollback_text(&tui);
 
     tui.type_text("\x1b[<64;20;10M"); // wheel up, SGR mouse report
@@ -700,7 +737,7 @@ fn a_wrapped_line_moves_by_rows_with_the_mouse_wheel() {
         if now != bottom {
             break now;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(
         up[3..],
@@ -716,7 +753,7 @@ fn a_wrapped_line_moves_by_rows_with_the_mouse_wheel() {
             "wheel down must return to the same rows.\n{}",
             tui.screen()
         );
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -724,13 +761,11 @@ fn a_wrapped_line_moves_by_rows_with_the_mouse_wheel() {
 fn the_top_of_a_line_taller_than_the_screen_can_be_reached() {
     // 40 rows of a 35-row pane: the line has to be readable from its start to
     // its end, the viewport starting in the middle of it.
-    let mut tui = Tui::start(&[]);
-    tui.wait_until_settled();
-    tui.drain_device();
+    let mut tui = wrapper_tui(None);
 
-    let line = long_line("tall-", 145 * 40);
-    tui.send_line(&line);
-    tui.wait_for("\\r\\n", SETTLE);
+    tui.send_line("!wrapper long tall- 5800");
+    // The command typed has no `END`; only the line it logs does.
+    tui.wait_for("END", SETTLE);
     assert!(
         !tui.screen().contains("tall-"),
         "the pane follows the bottom, so the start is above the viewport"
@@ -744,21 +779,10 @@ fn the_top_of_a_line_taller_than_the_screen_can_be_reached() {
 fn a_frozen_viewport_of_wrapped_lines_keeps_its_rows_while_the_buffer_rotates() {
     // Issue #218 again, with lines of several rows: the viewport slides by
     // buffer lines while it is frozen, and must land on the same rows.
-    let mut tui = Tui::start_with(StartOpts {
-        config_toml: Some("capacity = 100\n"),
-        ..Default::default()
-    });
-    tui.wait_until_settled();
-    tui.drain_device();
+    let mut tui = wrapper_tui(Some("capacity = 100\n"));
 
-    for i in 1..=100 {
-        if i % 4 == 0 {
-            tui.send_line(&long_line(&format!("W{i:03}-"), 400));
-        } else {
-            tui.send_line(&format!("L{i:03}"));
-        }
-    }
-    tui.wait_for("L099", SETTLE);
+    tui.send_line("!wrapper fill 100");
+    wait_for_row(&tui, "[wrapper:fill] L099");
 
     tui.type_text("\x1b[5~"); // PageUp
     tui.type_text("\x1b[5~");
@@ -768,7 +792,7 @@ fn a_frozen_viewport_of_wrapped_lines_keeps_its_rows_while_the_buffer_rotates() 
     let title = tui.title_row();
 
     for i in 1..=3 {
-        tui.send_line(&format!("NEW{i}"));
+        tui.send_line(&format!("!wrapper long NEW{i}- 20"));
     }
     tui.wait_for_ingest(&title, SETTLE);
 
@@ -779,7 +803,7 @@ fn a_frozen_viewport_of_wrapped_lines_keeps_its_rows_while_the_buffer_rotates() 
     );
 
     tui.type_text("\x1b[6;3~"); // Alt+PageDown = jump_end
-    tui.wait_for("NEW3", SETTLE);
+    wait_for_row(&tui, &format!("{WRAPPER_PREFIX}NEW3-"));
 }
 
 /// Injects three lines that do not match the test's search query, but only
