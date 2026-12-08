@@ -23,3 +23,10 @@ allow-dirty = ["msi"]
 # Linux build runner (mirrors the old release workflow's apt step).
 [dist.dependencies.apt]
 libudev-dev = '*'
+
+# dist's default for `aarch64-apple-darwin` is `macos-14`, which GitHub started
+# rejecting ("The configuration 'macos-14-arm64-us-default' is not supported")
+# during the v0.7.0 release, so the macOS build never got a runner. Pin a
+# current arm64 image instead.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
