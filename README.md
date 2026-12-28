@@ -585,7 +585,7 @@ A plugin can also be a test suite for the device: its `test_*` functions run wit
 
 ## Troubleshooting
 
-**No serial ports are listed.** Run `scope list` (or `scope list -v`) to see what `Scope` detects. If your device is missing, check the cable and drivers, and make sure you have permission to access the port — on Linux your user usually needs to be in the `dialout` group (`sudo usermod -aG dialout $USER`, then log out and back in).
+**No serial ports are listed.** Run `scope list` (or `scope list -v`) to see what `Scope` detects. If your device is missing, check the cable and drivers, and make sure you have permission to access the port — on Linux your user usually needs to be in the group that owns the port: `dialout` on Debian, Ubuntu and Fedora, `uucp` on Arch (`stat -c %G /dev/ttyUSB0` prints it). Add yourself with `sudo usermod -aG <group> $USER`, then log out and back in.
 
 **Auto-reconnect misbehaves on Windows.** This is a known limitation of the Windows build; reconnect works reliably on Linux and macOS.
 

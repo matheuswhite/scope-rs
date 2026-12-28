@@ -34,6 +34,19 @@ type SerialPort = serialport::TTYPort;
 #[cfg(target_os = "windows")]
 type SerialPort = serialport::COMPort;
 
+/// Which group, if any, a user can join to get access to a port.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+enum PortGroup {
+    /// The group with read/write access to the port.
+    Join(String),
+    /// Joining the port's group is no remedy: it has no read/write access, or
+    /// it is `root`.
+    NoneSuitable,
+    /// The port or the name of its group could not be read.
+    Unknown,
+}
+
 enum Port {
     Device(SerialPort),
     Sim(SimPort),
@@ -578,9 +591,9 @@ impl SerialInterface {
     /// failures with a well-known fix, a hint on what to do about it.
     fn open_error_message(port: &str, err: &serialport::Error) -> String {
         let mut message = format!("Cannot open \"{}\": {}", port, err.description);
-        if let Some(hint) = Self::open_error_hint(err) {
+        if let Some(hint) = Self::open_error_hint(port, err) {
             message.push_str(". ");
-            message.push_str(hint);
+            message.push_str(&hint);
         }
         message.push_str(". Retrying...");
         message
@@ -589,19 +602,62 @@ impl SerialInterface {
     /// A remedy for open failures whose cause is common and fixable outside
     /// scope. `serialport` maps EACCES to `PermissionDenied`, but EBUSY only
     /// survives as its `strerror` text ("Device or resource busy").
-    fn open_error_hint(err: &serialport::Error) -> Option<&'static str> {
+    fn open_error_hint(port: &str, err: &serialport::Error) -> Option<String> {
         match err.kind {
             serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied) => {
-                Some(if cfg!(target_os = "linux") {
-                    "Add your user to the port's group (usually `dialout`: `sudo usermod -aG dialout $USER`) and log in again"
-                } else {
-                    "Check that your user has read/write access to the port"
-                })
+                Some(Self::permission_hint(port))
             }
             _ if err.description.to_lowercase().contains("busy") => Some(
-                "Another program is using the port (on Linux, ModemManager often grabs /dev/ttyACM*)",
+                "Another program is using the port (on Linux, ModemManager often grabs /dev/ttyACM*)"
+                    .to_string(),
             ),
             _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn permission_hint(_port: &str) -> String {
+        "Check that your user has read/write access to the port".to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn permission_hint(port: &str) -> String {
+        Self::group_hint(&Self::port_group(port))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn group_hint(group: &PortGroup) -> String {
+        match group {
+            PortGroup::Join(name) => format!(
+                "Add your user to the port's group, `{name}` (`sudo usermod -aG {name} $USER`), and log in again"
+            ),
+            PortGroup::NoneSuitable => {
+                "No group you should join has access to the port: grant your user read/write access to it, e.g. with a udev rule"
+                    .to_string()
+            }
+            PortGroup::Unknown => {
+                "Add your user to the port's group (usually `dialout` or `uucp`) and log in again"
+                    .to_string()
+            }
+        }
+    }
+
+    /// The group that owns `port`. It is read from the device because its name
+    /// depends on the distribution: `dialout` on Debian and Fedora, `uucp` on
+    /// Arch.
+    #[cfg(target_os = "linux")]
+    fn port_group(port: &str) -> PortGroup {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(metadata) = std::fs::metadata(port) else {
+            return PortGroup::Unknown;
+        };
+        if metadata.gid() == 0 || metadata.mode() & 0o060 != 0o060 {
+            return PortGroup::NoneSuitable;
+        }
+        match nix::unistd::Group::from_gid(metadata.gid().into()) {
+            Ok(Some(group)) => PortGroup::Join(group.name),
+            _ => PortGroup::Unknown,
         }
     }
 
@@ -941,9 +997,49 @@ mod tests {
         );
         let message = SerialInterface::open_error_message("/dev/ttyACM0", &err);
         assert!(message.starts_with("Cannot open \"/dev/ttyACM0\": Permission denied. "));
-        #[cfg(target_os = "linux")]
-        assert!(message.contains("dialout"));
         assert!(message.ends_with(". Retrying..."));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permission_hint_names_the_group_of_the_port() {
+        let hint = SerialInterface::group_hint(&PortGroup::Join("uucp".to_string()));
+        assert!(hint.contains("`sudo usermod -aG uucp $USER`"));
+        assert!(!hint.contains("dialout"));
+
+        for group in [PortGroup::NoneSuitable, PortGroup::Unknown] {
+            assert!(!SerialInterface::group_hint(&group).contains("usermod"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_group_is_read_from_the_device() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o660);
+        let gid = file.as_file().metadata().unwrap().gid();
+        let expected = match nix::unistd::Group::from_gid(gid.into()).unwrap() {
+            _ if gid == 0 => PortGroup::NoneSuitable,
+            Some(group) => PortGroup::Join(group.name),
+            None => PortGroup::Unknown,
+        };
+        assert_eq!(SerialInterface::port_group(path), expected);
+
+        // Joining a group that has no access to the port would not help.
+        set_mode(0o600);
+        assert_eq!(SerialInterface::port_group(path), PortGroup::NoneSuitable);
+
+        assert_eq!(
+            SerialInterface::port_group("/dev/no-such-port"),
+            PortGroup::Unknown
+        );
     }
 
     #[test]
@@ -951,7 +1047,7 @@ mod tests {
         // EBUSY reaches us as `Unknown` + its strerror text.
         let err = serialport::Error::new(serialport::ErrorKind::Unknown, "Device or resource busy");
         assert!(
-            SerialInterface::open_error_hint(&err)
+            SerialInterface::open_error_hint("/dev/ttyACM0", &err)
                 .is_some_and(|hint| hint.contains("Another program"))
         );
     }
@@ -962,7 +1058,7 @@ mod tests {
             serialport::ErrorKind::Io(io::ErrorKind::NotFound),
             "No such file or directory",
         );
-        assert_eq!(SerialInterface::open_error_hint(&err), None);
+        assert_eq!(SerialInterface::open_error_hint("/dev/ttyACM0", &err), None);
     }
 
     fn usb(vid: u16, pid: u16, serial: Option<&str>) -> UsbPortInfo {
