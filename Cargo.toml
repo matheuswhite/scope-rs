@@ -75,6 +75,11 @@ object = { version = "0.38", default-features = false, features = [
     "std",
 ] }
 
+# Names the group that owns a serial port the user may not open, for the hint in
+# `interfaces/serial_if.rs`.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.29", default-features = false, features = ["user"] }
+
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3.4.3"
 
