@@ -8,7 +8,6 @@ rust-version = "1.92.0"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/matheuswhite/scope-rs"
-homepage = "https://github.com/matheuswhite/scope-rs"
 keywords = ["serial", "monitor", "windows", "linux", "plugin"]
 exclude = [
   "/.git/",
